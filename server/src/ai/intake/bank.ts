@@ -118,23 +118,23 @@ async function partyInNarration(db: Db, b: BankContext, l: StatementLine, dir: D
   return rows[0];
 }
 
-/** An open bill of this party for exactly this amount: the payment settles that bill. */
-async function matchingBill(db: Db, companyId: string, ledgerId: string, amount: bigint, dir: Direction): Promise<string | null> {
+/** An open bill of this party for exactly this amount: the payment settles that bill (ref and bill date, see bill_lines). */
+async function matchingBill(db: Db, companyId: string, ledgerId: string, amount: bigint, dir: Direction): Promise<{ ref: string; date: string | null } | null> {
   const want = dir === 'IN' ? amount : -amount;
-  const r = await maybeOne<{ bill_ref: string }>(db,
-    `SELECT bill_ref FROM bill_allocations WHERE company_id = $1 AND ledger_id = $2 AND alloc_type IN ('NEW_REF','AGST_REF')
-      GROUP BY bill_ref HAVING SUM(amount_minor) = $3 ORDER BY MIN(bill_date) LIMIT 1`, [companyId, ledgerId, want]);
-  return r?.bill_ref ?? null;
+  const r = await maybeOne<{ bill_ref: string; bill_key: string | null }>(db,
+    `SELECT bill_ref, bill_key::text FROM bill_lines WHERE company_id = $1 AND ledger_id = $2 AND alloc_type IN ('NEW_REF','AGST_REF')
+      GROUP BY bill_ref, bill_key HAVING SUM(amount_minor) = $3 ORDER BY COALESCE(bill_key, MIN(bill_date)) LIMIT 1`, [companyId, ledgerId, want]);
+  return r ? { ref: r.bill_ref, date: r.bill_key } : null;
 }
 
 /** Builds the voucher for one statement line once the other side ("counter" ledger) is known. */
-export function bankPayload(b: { bankLedgerId: string; isCashBank: (id: string) => boolean }, l: StatementLine, counterLedgerId: string, billRef: string | null): VoucherInputRaw {
+export function bankPayload(b: { bankLedgerId: string; isCashBank: (id: string) => boolean }, l: StatementLine, counterLedgerId: string, billRef: string | null, billDate: string | null = null): VoucherInputRaw {
   const dir = direction(l);
   const amount = fromMinor(lineAmount(l));
   const contra = b.isCashBank(counterLedgerId);
   const voucherType = contra ? 'CONTRA' : dir === 'IN' ? 'RECEIPT' : 'PAYMENT';
   const bank = { ledgerId: b.bankLedgerId, side: dir === 'IN' ? 'DR' : 'CR', amount } as const;
-  const other = { ledgerId: counterLedgerId, side: dir === 'IN' ? 'CR' : 'DR', amount, billRef } as const;
+  const other = { ledgerId: counterLedgerId, side: dir === 'IN' ? 'CR' : 'DR', amount, billRef, ...(billRef && billDate ? { billDate } : {}) } as const;
   return {
     voucherType, date: l.date,
     narration: [l.narration, l.ref ? `Ref ${l.ref}` : null].filter(Boolean).join(' · ').slice(0, 1000),
@@ -168,6 +168,7 @@ export async function proposeBankLines(db: Db, b: BankContext, st: Statement): P
     let counter: { id: string; name: string } | null = null;
     let suggestion: Suggestion = { how: 'none', confidence: 'low', reason: 'No rule or party matched this narration' };
     let billRef: string | null = null;
+    let billDate: string | null = null;
 
     const learned = await learnedRule(db, ctx.company.id, dir, narrationPattern(l.narration));
     if (learned) {
@@ -189,7 +190,9 @@ export async function proposeBankLines(db: Db, b: BankContext, st: Statement): P
       const party = await partyInNarration(db, b, l, dir);
       if (party) {
         counter = { id: party.ledger_id, name: party.name };
-        billRef = await matchingBill(db, ctx.company.id, party.ledger_id, amount, dir);
+        const bill = await matchingBill(db, ctx.company.id, party.ledger_id, amount, dir);
+        billRef = bill?.ref ?? null;
+        billDate = bill?.date ?? null;
         suggestion = {
           how: 'party', confidence: party.group_ok ? 'high' : 'medium',
           reason: `${party.name} appears in the narration${billRef ? `; settles bill ${billRef} of the same amount` : ''}${party.group_ok ? '' : ' (but the party is on the other side of your books; check)'}`,
@@ -199,7 +202,7 @@ export async function proposeBankLines(db: Db, b: BankContext, st: Statement): P
 
     if (counter) {
       // Cash/bank as the other side makes it a contra entry, which can't carry a bill reference.
-      const payload = bankPayload({ bankLedgerId: b.bankLedgerId, isCashBank }, l, counter.id, isCashBank(counter.id) ? null : billRef);
+      const payload = bankPayload({ bankLedgerId: b.bankLedgerId, isCashBank }, l, counter.id, isCashBank(counter.id) ? null : billRef, billDate);
       out.push({ ...base, status: suggestion.confidence === 'high' ? 'READY' : 'NEEDS_INPUT', payload, matchedVoucherId: null,
         suggestion: { ...suggestion, counterLedgerId: counter.id, counterName: counter.name } });
     } else {
