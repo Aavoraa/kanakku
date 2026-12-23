@@ -138,7 +138,7 @@ export function VoucherView({ params }: { params: { id: string } }) {
       {v.taxes.length > 0 && <Panel title="GST">
         <table className="list">
           <thead><tr><th>Line</th><th>HSN/SAC</th><th>Tax</th><th className="num">Taxable ₹</th><th className="num">Tax ₹</th></tr></thead>
-          <tbody>{v.taxes.map((t, i) => <tr key={i}><td>{t.itemLineNo}</td><td>{t.hsnSac ?? '—'}</td><td>{t.component} {pct(t.ratePpm)}{t.reverseCharge ? ' (RCM)' : ''}{!t.itcEligible ? ' · no ITC' : ''}</td><td className="num">{inr(t.taxableMinor)}</td><td className="num">{inr(t.taxMinor)}</td></tr>)}</tbody>
+          <tbody>{v.taxes.map((t, i) => <tr key={i}><td>{t.itemLineNo}</td><td>{t.hsnSac ?? '—'}</td><td>{t.component === 'NONE' ? 'No GST' : `${t.component} ${pct(t.ratePpm)}`}{t.reverseCharge ? ' (RCM)' : ''}{!t.itcEligible ? ' · no ITC' : ''}</td><td className="num">{inr(t.taxableMinor)}</td><td className="num">{inr(t.taxMinor)}</td></tr>)}</tbody>
         </table>
       </Panel>}
       </div>}

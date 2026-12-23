@@ -1,3 +1,4 @@
+import { UNTAXED } from '../ledger/plan';
 import { many, maybeOne, one, type Db } from '../db/client';
 import { AppError } from '../lib/errors';
 import { STATES } from '../lib/gstin';
@@ -25,7 +26,9 @@ export async function invoiceForPrint(db: Db, companyId: string, voucherId: stri
 }
 
 /** The printable sheet. `title` names a document that is not a tax invoice (Quotation, Sales Order). */
-export async function buildInvoiceSheet(db: Db, companyId: string, v: SheetVoucher, opts: { title?: string } = {}) {
+export async function buildInvoiceSheet(db: Db, companyId: string, source: SheetVoucher, opts: { title?: string } = {}) {
+  // Lines without GST are recorded for the returns only: no tax row is printed for them.
+  const v = { ...source, taxes: source.taxes.filter((t) => t.component !== UNTAXED) };
   const type = v.voucherType;
   if (!['SALES', 'PURCHASE', 'CREDIT_NOTE', 'DEBIT_NOTE'].includes(type)) {
     throw new AppError('NOT_AN_INVOICE', 409, 'Only sales, purchases and credit or debit notes print as invoices.');

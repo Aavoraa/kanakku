@@ -7,6 +7,7 @@ import { createParty } from '../src/ledger/masters';
 import { deleteVoucher } from '../src/ledger/remove';
 import { makeGstin } from '../src/lib/gstin';
 import { gstr1, gstr3b } from '../src/gst/returns';
+import { invoiceForPrint } from '../src/reports/invoice';
 import { config } from '../src/config';
 
 // The demo company is in Maharashtra (27). February 2027 is kept for these entries alone.
@@ -82,6 +83,17 @@ describe('GSTR-1 for the portal', () => {
   it('splits HSN into B2B and B2C (from May 2025), net of credit notes, with the unit code', () => {
     expect(j.hsn.hsn_b2b).toEqual([{ num: 1, hsn_sc: '2523', desc: 'Cement OPC 53 Grade', uqc: 'BAG', qty: 140, rt: 18, txval: 56000, iamt: 3600, camt: 3240, samt: 3240, csamt: 0 }]);
     expect(j.hsn.hsn_b2c[0]).toMatchObject({ hsn_sc: '2523', qty: 315, txval: 126000 });
+  });
+
+  it('reports sales without GST as nil-rated, and prints no tax row for them', async () => {
+    const cement = (await one<{ id: string }>(db, `SELECT id FROM stock_items WHERE company_id = $1 AND name = 'Cement OPC 53 Grade'`, [companyId])).id;
+    const abc = (await one<{ id: string }>(db, `SELECT id FROM counterparties WHERE company_id = $1 AND legal_name = 'ABC Corp'`, [companyId])).id;
+    const v = await post({ voucherType: 'SALES', date: '2027-03-05', counterpartyId: abc, items: [{ itemId: cement, qty: '5', rate: '400', amount: '2000.00', gstRate: '0' }] });
+    const g1 = await gstr1(db, companyId, '2027-03-01', '2027-03-31');
+    expect((g1.json as { nil: unknown }).nil).toEqual({ inv: [{ sply_ty: 'INTRB2B', nil_amt: 2000, expt_amt: 0, ngsup_amt: 0 }] });
+    expect((await gstr3b(db, companyId, '2027-03-01', '2027-03-31')).json.sup_details.osup_nil_exmp).toEqual({ txval: 2000 });
+    const sheet = await invoiceForPrint(db, companyId, v.id);
+    expect(sheet).toMatchObject({ title: 'Bill of Supply', taxes: [], taxableMinor: 200000n });
   });
 
   it('GSTR-3B follows the same sales, and refuses a period longer than a quarter', async () => {

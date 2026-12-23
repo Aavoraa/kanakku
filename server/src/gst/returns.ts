@@ -2,6 +2,7 @@ import { many, maybeOne, one, type Db } from '../db/client';
 import { AppError, invalid } from '../lib/errors';
 import { isIsoDate } from '../lib/dates';
 import { toMinor } from '../lib/money';
+import { UNTAXED } from '../ledger/plan';
 
 /**
  * GSTR-1 and GSTR-3B as the GST portal takes them (JSON upload: GSTR-1 through the Returns Offline Tool / "Upload
@@ -81,6 +82,7 @@ async function outwardDocs(db: Db, companyId: string, from: string, to: string, 
     for (const t of vt) {
       const l = lineOf(t.item_line_no !== null ? `i${t.item_line_no}` : `r${t.component === 'IGST' ? t.rate_ppm : t.rate_ppm * 2}`, {});
       if (t.component === 'IGST' || t.component === 'CGST') { l.taxable = abs(t.taxable); l.rate = pct(t.component === 'IGST' ? t.rate_ppm : t.rate_ppm * 2); }
+      else if (t.component === UNTAXED) l.taxable = abs(t.taxable);   // nil-rated / exempt: rate stays 0
       if (t.component === 'IGST') l.iamt += abs(t.tax);
       else if (t.component === 'CGST') l.camt += abs(t.tax);
       else if (t.component === 'SGST' || t.component === 'UTGST') l.samt += abs(t.tax);
