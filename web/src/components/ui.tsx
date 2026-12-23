@@ -1,4 +1,5 @@
 import { useEffect, useRef, type ReactNode } from 'react';
+import { ReportActions } from './ReportActions';
 import { useKeys } from '../keys';
 import { inr, drcr } from '../format';
 import type { TreeNode } from '../api';
@@ -19,14 +20,15 @@ export function Modal({ title, onClose, children, wide }: { title: string; onClo
   );
 }
 
-export function ScreenHead({ title, sub, children }: { title: string; sub?: ReactNode; children?: ReactNode }) {
+/** A page title with its controls. `exportable` adds Excel and Print / PDF for report screens. */
+export function ScreenHead({ title, sub, children, exportable }: { title: string; sub?: ReactNode; children?: ReactNode; exportable?: boolean }) {
   return (
     <div className="screen-head">
       <div>
         <h1>{title}</h1>
         {sub && <div className="sub">{sub}</div>}
       </div>
-      <div className="head-actions">{children}</div>
+      <div className="head-actions">{children}{exportable && <ReportActions />}</div>
     </div>
   );
 }

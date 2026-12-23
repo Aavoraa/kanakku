@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { tagVoucher } from '../costcentres/service';
 import Decimal from 'decimal.js';
 import { many, maybeOne, one, type Db, type Database } from '../db/client';
 import { AppError, invalid, notFound } from '../lib/errors';
@@ -163,6 +164,7 @@ export async function postInTx(tx: Db, companyId: string, input: VoucherInput, o
     if (opts.draftId) {
       await tx.query(`UPDATE voucher_drafts SET status = 'POSTED', posted_voucher_id = $2, updated_at = now() WHERE id = $1`, [opts.draftId, v.id]);
     }
+    if (input.costCentreId) await tagVoucher(tx, companyId, v.id, input.costCentreId, opts.userId);
     await audit(tx, companyId, opts.userId, opts.source, 'POST', 'voucher', v.id, null, { voucherNo, type: input.voucherType, total: plan.totalMinor.toString() });
     return { id: v.id, voucherNo, voucherType: input.voucherType, date: input.date, totalMinor: plan.totalMinor, alreadyPosted: false };
   }
@@ -379,7 +381,11 @@ async function insertPosted(tx: Db, r: PostedRecord): Promise<{ id: string; chai
 export const bigintJson = (_k: string, v: unknown) => (typeof v === 'bigint' ? v.toString() : v);
 
 /** Posts the mirror image of a voucher. The original stays; reports net the two to zero. */
-type ReverseOptions = { userId: string; source: Source; date?: string; idempotencyKey?: string; skipStockCheck?: boolean };
+type ReverseOptions = {
+  userId: string; source: Source; date?: string; idempotencyKey?: string; skipStockCheck?: boolean;
+  /** Deleting or editing: the hidden cancelling voucher is numbered after the original ("SI/26-27/0002-C"), not from the series. */
+  cancelNo?: boolean;
+};
 
 export async function reverseVoucher(db: Database, companyId: string, voucherId: string, opts: ReverseOptions): Promise<PostedVoucher> {
   return db.transaction((tx) => reverseInTx(tx, companyId, voucherId, opts));
@@ -434,7 +440,8 @@ export async function reverseInTx(tx: Db, companyId: string, voucherId: string, 
       `SELECT line_no, item_id, godown_id, qty::text, unit_cost::text FROM inventory_entries WHERE voucher_id = $1 ORDER BY line_no`, [voucherId]);
 
     const fy = fiscalYear(date, ctx.company.fy_start_month);
-    const voucherNo = await nextNumber(tx, v.voucher_type_id, fy, { prefix: v.prefix, base: v.base_type, date, company: ctx.company });
+    // A deleted or edited invoice leaves only its own number unused (reported as cancelled), not the next one too.
+    const voucherNo = opts.cancelNo ? `${v.voucher_no}-C` : await nextNumber(tx, v.voucher_type_id, fy, { prefix: v.prefix, base: v.base_type, date, company: ctx.company });
     const posted = await insertPosted(tx, {
       companyId, voucherTypeId: v.voucher_type_id, fiscalYear: fy, voucherNo, date,
       counterpartyId: v.counterparty_id, partyRefNo: null, partyRefDate: null, originalRef: v.voucher_no,
@@ -504,8 +511,13 @@ export async function audit(db: Db, companyId: string, actor: string, channel: s
 export async function alterVoucher(db: Database, companyId: string, voucherId: string, raw: unknown, opts: PostOptions) {
   const input = parseInput(raw);
   return db.transaction(async (tx) => {
-    const reversal = await reverseInTx(tx, companyId, voucherId, { userId: opts.userId, source: opts.source, idempotencyKey: `alter-reverse:${opts.idempotencyKey}`, skipStockCheck: true });
+    const reversal = await reverseInTx(tx, companyId, voucherId, { userId: opts.userId, source: opts.source, idempotencyKey: `alter-reverse:${opts.idempotencyKey}`, skipStockCheck: true, cancelNo: true });
     const posted = await postInTx(tx, companyId, input, { ...opts, skipStockCheck: true });
+    // The old version and its reversal leave the Day Book; Deleted entries lists it as edited, linked to the new one.
+    await tx.query(
+      `INSERT INTO voucher_removals (company_id, voucher_id, reversal_id, replaced_by, kind, removed_by)
+       VALUES ($1,$2,$3,$4,'EDITED',$5) ON CONFLICT (voucher_id) DO NOTHING`,
+      [companyId, voucherId, reversal.id, posted.id, opts.userId]);
     // Stock is checked on the net result: correcting a purchase whose goods were sold is fine if the corrected one still covers them.
     const items = await many<{ item_id: string }>(tx, `SELECT DISTINCT item_id FROM inventory_entries WHERE voucher_id = ANY($1::uuid[])`, [[reversal.id, posted.id]]);
     const from = reversal.date < posted.date ? reversal.date : posted.date;

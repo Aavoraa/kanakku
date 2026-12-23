@@ -6,7 +6,7 @@ import { todayIST } from './format';
 
 export type Screen =
   | 'gateway' | 'voucher' | 'daybook' | 'voucher-view' | 'tb' | 'pl' | 'bs' | 'ageing' | 'ledger'
-  | 'stock' | 'gst' | 'masters' | 'review' | 'review-doc' | 'settings' | 'compliance' | 'profile' | 'petty-cash' | 'assets' | 'upkeep';
+  | 'stock' | 'gst' | 'masters' | 'review' | 'review-doc' | 'settings' | 'compliance' | 'profile' | 'petty-cash' | 'assets' | 'upkeep' | 'invoice-print' | 'removed' | 'bank-rec' | 'recurring' | 'sales-docs' | 'gst-returns' | 'cash-flow' | 'budget' | 'cost-centres' | 'tally' | 'payroll';
 
 export interface Route {
   screen: Screen; params?: Record<string, any>;

@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { api, c, ApiError } from '../api';
+import { api, c, ApiError, type PartyContact } from '../api';
+import { compactDetails, ContactFields } from './InvoiceFields';
 import { useApp } from '../state';
 import { ErrorBox, Modal } from './ui';
 
@@ -11,13 +12,14 @@ export function PartyForm({ initialName = '', kind: initialKind = 'CUSTOMER', on
 }) {
   const { status, refreshMasters, toast } = useApp();
   const [f, setF] = useState({ name: initialName, kind: initialKind, gstin: '', stateCode: '', city: '', phone: '', creditDays: '', openingBalance: '', regType: '' });
+  const [contact, setContact] = useState<PartyContact>({});
   const [err, setErr] = useState<Err>(null);
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
   const save = async () => {
     try {
       const r = await api.post<{ id: string }>(c('/parties'), {
         ...f, gstin: f.gstin || null, stateCode: f.stateCode || null, creditDays: f.creditDays ? Number(f.creditDays) : null,
-        openingBalance: f.openingBalance || null, regType: f.regType || null,
+        openingBalance: f.openingBalance || null, regType: f.regType || null, contact: compactDetails(contact) ?? {},
       });
       await refreshMasters();
       toast(`Created ${f.name}`);
@@ -52,6 +54,7 @@ export function PartyForm({ initialName = '', kind: initialKind = 'CUSTOMER', on
         <label>City<input value={f.city} onChange={set('city')} /></label>
         <label>Phone<input value={f.phone} onChange={set('phone')} /></label>
         <label>Credit days<input value={f.creditDays} onChange={set('creditDays')} inputMode="numeric" /></label>
+        <ContactFields value={contact} onChange={setContact} />
         <label>Opening balance (₹)<input value={f.openingBalance} onChange={set('openingBalance')} inputMode="decimal" placeholder={f.kind === 'CUSTOMER' ? 'they owe you' : 'you owe them'} /></label>
         <ErrorBox error={err} />
         <div className="form-actions"><button type="submit" className="primary">Create party</button></div>

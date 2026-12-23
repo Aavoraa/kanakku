@@ -1,4 +1,5 @@
 import { many, one, type Db } from '../db/client';
+import { hiddenVouchers } from '../ledger/remove';
 import { monthStart, resolvePeriod, shiftMonths, todayIST } from '../lib/dates';
 import { ageing } from './registers';
 import { gstSummary } from './gst';
@@ -25,6 +26,33 @@ export async function typeTotal(db: Db, companyId: string, baseType: string, fro
 export async function cashBalance(db: Db, companyId: string, asOf: string) {
   return groupBalance(db, companyId, ['CASH_IN_HAND'], asOf);
 }
+/**
+ * Petty cash boxes (imprest): the cash they hold, how many are in use, and how many have fallen below a quarter of their
+ * float (when the bell asks for a top-up). Their ledgers sit under Cash-in-Hand, so the dashboard shows them apart.
+ */
+export async function pettyCashSummary(db: Db, companyId: string, asOf: string) {
+  const rows = await many<{ active: boolean; float_minor: bigint; bal: bigint }>(db,
+    `SELECT b.active, b.float_minor,
+            COALESCE((SELECT SUM(e.amount_minor) FROM ledger_entries e WHERE e.ledger_id = b.ledger_id AND e.voucher_date <= $2), 0)::bigint AS bal
+       FROM petty_cash_boxes b WHERE b.company_id = $1`, [companyId, asOf]);
+  return {
+    totalMinor: rows.reduce((t, r) => t + r.bal, 0n),
+    boxes: rows.filter((r) => r.active).length,
+    low: rows.filter((r) => r.active && r.bal * 100n < r.float_minor * 25n).length,
+  };
+}
+
+/** Cash in hand without the petty cash boxes (shown on their own). */
+async function mainCash(db: Db, companyId: string, asOf: string) {
+  const r = await one<{ s: bigint }>(db,
+    `WITH grp AS (SELECT path FROM ledger_groups WHERE company_id = $1 AND system_code = 'CASH_IN_HAND')
+     SELECT COALESCE(SUM(e.amount_minor), 0)::bigint AS s
+       FROM ledger_entries e JOIN ledgers l ON l.id = e.ledger_id JOIN ledger_groups g ON g.id = l.group_id
+      WHERE e.company_id = $1 AND e.voucher_date <= $2 AND EXISTS (SELECT 1 FROM grp WHERE g.path <@ grp.path)
+        AND l.id NOT IN (SELECT ledger_id FROM petty_cash_boxes WHERE company_id = $1)`, [companyId, asOf]);
+  return r.s;
+}
+
 export async function bankBalance(db: Db, companyId: string, asOf: string) {
   return groupBalance(db, companyId, ['BANK_ACCOUNTS', 'BANK_OD'], asOf);
 }
@@ -64,11 +92,12 @@ export async function dashboard(db: Db, companyId: string) {
                WHERE e.voucher_id = v.id ORDER BY (l.tax_component IS NOT NULL), (l.system_code IS NOT NULL), e.line_no LIMIT 1)) AS party
        FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
        LEFT JOIN counterparties cp ON cp.id = v.counterparty_id
-      WHERE v.company_id = $1 AND t.base_type <> 'OPENING'
+      WHERE v.company_id = $1 AND t.base_type <> 'OPENING' AND v.id NOT IN (${hiddenVouchers('$1')})
       ORDER BY v.chain_seq DESC LIMIT 8`, [companyId]);
   return {
     today,
-    cashMinor: await cashBalance(db, companyId, today),
+    cashMinor: await mainCash(db, companyId, today),
+    pettyCash: await pettyCashSummary(db, companyId, today),
     bankMinor: await bankBalance(db, companyId, today),
     receivablesMinor: recv.totals.total,
     receivablesOver60Minor: recv.totals.d61_90 + recv.totals.d90plus,

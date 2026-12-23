@@ -5,8 +5,9 @@ import { useKeys } from '../keys';
 import { Picker } from '../components/Picker';
 import { Empty, Kbd, Panel, ScreenHead, Stat, Tree } from '../components/ui';
 import { drcr, fmtDate, fyStart, inr, pct } from '../format';
+import { PaymentReminders, sendReminder } from '../components/PaymentReminders';
 
-function useReport<T>(path: string | null, deps: unknown[]) {
+export function useReport<T>(path: string | null, deps: unknown[]) {
   const { dataVersion, toast } = useApp();
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -24,7 +25,7 @@ function useReport<T>(path: string | null, deps: unknown[]) {
   return { data, error };
 }
 
-function DateField({ label, value, onChange, hotkey }: { label: string; value: string; onChange: (v: string) => void; hotkey?: boolean }) {
+export function DateField({ label, value, onChange, hotkey }: { label: string; value: string; onChange: (v: string) => void; hotkey?: boolean }) {
   const ref = useRef<HTMLInputElement>(null);
   useKeys(hotkey ? { F2: () => { ref.current?.focus(); } } : {});
   return <label><span>{label}{hotkey && <> <Kbd>F2</Kbd></>}</span><input ref={ref} type="date" value={value} onChange={(e) => onChange(e.target.value)} /></label>;
@@ -39,7 +40,7 @@ export function TrialBalance() {
   const diff = data ? BigInt(data.totalDebitMinor) - BigInt(data.totalCreditMinor) : 0n;
   return (
     <div>
-      <ScreenHead title="Trial Balance" sub={`as at ${fmtDate(asOf)} · ${app.company.name}`}><DateField label="As at" value={asOf} onChange={setAsOf} hotkey /></ScreenHead>
+      <ScreenHead exportable title="Trial Balance" sub={`as at ${fmtDate(asOf)} · ${app.company.name}`}><DateField label="As at" value={asOf} onChange={setAsOf} hotkey /></ScreenHead>
       {data && (
         <section className="tiles" aria-label="Totals">
           <Stat label="Total debit" value={`₹${inr(data.totalDebitMinor)}`} />
@@ -70,7 +71,7 @@ export function ProfitLoss() {
   const v = (name: string, amount: string): TreeNode => ({ kind: 'virtual', id: name, name, amountMinor: amount, children: [] });
   return (
     <div>
-      <ScreenHead title="Profit & Loss A/c" sub={`${fmtDate(from)} to ${fmtDate(to)}`}>
+      <ScreenHead exportable title="Profit & Loss A/c" sub={`${fmtDate(from)} to ${fmtDate(to)}`}>
         <DateField label="From" value={from} onChange={setFrom} hotkey /><DateField label="To" value={to} onChange={setTo} />
       </ScreenHead>
       {data && (
@@ -116,7 +117,7 @@ export function BalanceSheet() {
   const { data } = useReport<{ liabilities: TreeNode[]; assets: TreeNode[]; totalAssetsMinor: string; totalLiabilitiesMinor: string; differenceMinor: string }>(`/reports/balance-sheet?as_of=${asOf}`, []);
   return (
     <div>
-      <ScreenHead title="Balance Sheet" sub={`as at ${fmtDate(asOf)}`}><DateField label="As at" value={asOf} onChange={setAsOf} hotkey /></ScreenHead>
+      <ScreenHead exportable title="Balance Sheet" sub={`as at ${fmtDate(asOf)}`}><DateField label="As at" value={asOf} onChange={setAsOf} hotkey /></ScreenHead>
       {data && <>
         <section className="tiles" aria-label="Totals">
           <Stat label="Liabilities" value={`₹${inr(data.totalLiabilitiesMinor)}`} />
@@ -142,7 +143,7 @@ export function BalanceSheet() {
 }
 
 interface AgeingData {
-  parties: { ledgerId: string; party: string; buckets: Record<string, string>; bills: { billRef: string; billDate: string; dueDate: string | null; daysOverdue: number | null; amountMinor: string }[] }[];
+  parties: { ledgerId: string; counterpartyId: string | null; party: string; buckets: Record<string, string>; bills: { billRef: string; billDate: string; dueDate: string | null; daysOverdue: number | null; amountMinor: string }[] }[];
   totals: Record<string, string>;
 }
 
@@ -151,14 +152,17 @@ export function Ageing({ params }: { params?: { side?: 'receivable' | 'payable' 
   const [side, setSide] = useState<'receivable' | 'payable'>(params?.side ?? 'receivable');
   const [asOf, setAsOf] = useState(app.status.today);
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [showReminders, setShowReminders] = useState(false);
   const { data } = useReport<AgeingData>(`/reports/ageing?side=${side}&as_of=${asOf}`, []);
   const cols: [string, string][] = [['notDue', 'Not due'], ['d1_30', '1–30'], ['d31_60', '31–60'], ['d61_90', '61–90'], ['d90plus', '90+'], ['unadjusted', 'On account'], ['total', 'Total']];
   return (
     <div>
-      <ScreenHead title={side === 'receivable' ? 'Receivables ageing' : 'Payables ageing'} sub={`days past due, as at ${fmtDate(asOf)}`}>
+      <ScreenHead exportable title={side === 'receivable' ? 'Receivables ageing' : 'Payables ageing'} sub={`days past due, as at ${fmtDate(asOf)}`}>
         <label>Side<select value={side} onChange={(e) => setSide(e.target.value as typeof side)}><option value="receivable">Receivables</option><option value="payable">Payables</option></select></label>
         <DateField label="As at" value={asOf} onChange={setAsOf} hotkey />
+        {side === 'receivable' && <button onClick={() => setShowReminders((s) => !s)} aria-expanded={showReminders}>Payment reminders</button>}
       </ScreenHead>
+      {side === 'receivable' && showReminders && <PaymentReminders />}
       {data && data.parties.length > 0 && (
         <section className="tiles" aria-label="Ageing buckets">
           {/* Six tiles fit one row: "on account" rides on the Total tile as a note. */}
@@ -185,6 +189,9 @@ export function Ageing({ params }: { params?: { side?: 'receivable' | 'payable' 
                     <td className="num" colSpan={2}>{inr(b.amountMinor)}</td>
                   </tr>
                 ))}
+                {expanded === p.ledgerId && side === 'receivable' && p.counterpartyId && p.bills.some((b) => (b.daysOverdue ?? 0) > 0) && (
+                  <tr className="sub-row"><td colSpan={8}><button className="small" onClick={() => void sendReminder(app, p.counterpartyId!, p.party)}>Send payment reminder to {p.party}</button></td></tr>
+                )}
               </FragmentRows>
             ))}
           </tbody>
@@ -211,7 +218,7 @@ export function LedgerStatement({ params }: { params?: { ledgerId?: string; from
   const options = useMemo(() => app.masters.ledgers.map((l) => ({ id: l.id, label: l.name, sub: l.groupName, right: drcr(l.balanceMinor) })), [app.masters.ledgers]);
   return (
     <div>
-      <ScreenHead title={data?.ledger.name ?? 'Ledger statement'} sub={data ? `${data.ledger.group} · ${fmtDate(from)} to ${fmtDate(to)}` : 'Choose a ledger'}>
+      <ScreenHead exportable title={data?.ledger.name ?? 'Ledger statement'} sub={data ? `${data.ledger.group} · ${fmtDate(from)} to ${fmtDate(to)}` : 'Choose a ledger'}>
         <label className="grow">Ledger<Picker options={options} value={ledgerId} onChange={setLedgerId} placeholder="Type a ledger or party" autoFocus={!ledgerId} /></label>
         <DateField label="From" value={from} onChange={setFrom} hotkey /><DateField label="To" value={to} onChange={setTo} />
       </ScreenHead>
@@ -256,7 +263,7 @@ export function StockSummary() {
   const total = data?.reduce((s, r) => s + BigInt(r.valueMinor), 0n) ?? 0n;
   return (
     <div>
-      <ScreenHead title="Stock Summary" sub={`closing stock as at ${fmtDate(asOf)}`}><DateField label="As at" value={asOf} onChange={setAsOf} hotkey /></ScreenHead>
+      <ScreenHead exportable title="Stock Summary" sub={`closing stock as at ${fmtDate(asOf)}`}><DateField label="As at" value={asOf} onChange={setAsOf} hotkey /></ScreenHead>
       {data && (
         <section className="tiles" aria-label="Summary">
           <Stat label="Items" value={data.length} />
@@ -286,7 +293,7 @@ export function GstSummary() {
   const { data } = useReport<G>(`/reports/gst-summary?from=${from}&to=${to}`, []);
   return (
     <div>
-      <ScreenHead title="GST Summary" sub={`${fmtDate(from)} to ${fmtDate(to)} · the figures behind GSTR-3B`}>
+      <ScreenHead exportable title="GST Summary" sub={`${fmtDate(from)} to ${fmtDate(to)} · the figures behind GSTR-3B`}>
         <DateField label="From" value={from} onChange={setFrom} hotkey /><DateField label="To" value={to} onChange={setTo} />
       </ScreenHead>
       {data && <>
@@ -318,7 +325,7 @@ export function GstSummary() {
             </table>
           )}
         </Panel>
-        <p className="hint-bar">GSTR-1 / 3B JSON export and GSTR-2B reconciliation are Phase 4.</p>
+        <p className="hint-bar no-print">Files for the GST portal (GSTR-1, GSTR-3B) and GSTR-2B matching are under <button className="link" onClick={() => app.go({ screen: 'gst-returns' })}>GST returns</button>.</p>
       </>}
     </div>
   );

@@ -6,6 +6,7 @@ import { many, maybeOne, one, type Db, type Database } from '../db/client';
 import { config } from '../config';
 import { AppError, notFound } from '../lib/errors';
 import { addDays, shortDate, todayIST } from '../lib/dates';
+import { background } from '../lib/background';
 import { isValidGstin, gstinState, stateCodeFrom } from '../lib/gstin';
 import { formatINR, fromMinor } from '../lib/money';
 import { decToMinor, parseAmount } from '../lib/parse';
@@ -27,6 +28,7 @@ import { bankPayload, direction, lineAmount, proposeBankLines } from './intake/b
 import { autoPost, finishIfDone, saveProposals, type Proposal } from './intake/entries';
 import { proposeJournal, proposeRegister } from './intake/proposals';
 import { classifyBankLines, classifyDocument, extractStatement, extractWorkings, mediaBlock, type AccountForAi, type DocType } from './intake/llm';
+import type { Part } from './model';
 
 const MAX_BYTES = 20 * 1024 * 1024;
 
@@ -46,10 +48,9 @@ export async function ingestDocument(db: Database, companyId: string, file: { na
   const sha = crypto.createHash('sha256').update(file.data).digest('hex');
   const existing = await maybeOne<{ id: string; status: string }>(db, `SELECT id, status FROM documents WHERE company_id = $1 AND sha256 = $2`, [companyId, sha]);
   if (existing) throw new AppError('DUPLICATE_FILE', 409, 'This exact file was already uploaded', { documentId: existing.id, status: existing.status });
-  fs.mkdirSync(config.uploadDir, { recursive: true });
   const ext = path.extname(file.name).toLowerCase().replace(/[^.a-z0-9]/g, '') || '';
   const key = `${sha}${ext}`;
-  fs.writeFileSync(path.join(config.uploadDir, key), file.data);
+  await saveDocumentFile(db, key, file.data);
   const doc = await one<{ id: string }>(db,
     `INSERT INTO documents (company_id, sha256, file_name, storage_key, mime, size_bytes, status, uploaded_by, options)
      VALUES ($1,$2,$3,$4,$5,$6,'RECEIVED',$7,$8) RETURNING id`,
@@ -65,10 +66,14 @@ const CONCURRENCY = 2;
 
 /** Documents queued or being read; a document is never in the queue twice. */
 const active = new Set<string>();
+/** Settles each document's keep-alive promise once it has been read (or failed). */
+const finished = new Map<string, () => void>();
 
 export function enqueue(db: Database, documentId: string) {
   if (active.has(documentId)) return;
   active.add(documentId);
+  // On Vercel the function must stay alive until this document is read, even while it waits in the queue.
+  void background(new Promise<void>((resolve) => finished.set(documentId, resolve)));
   queue.push(documentId);
   pump(db);
 }
@@ -79,7 +84,7 @@ function pump(db: Database) {
     running++;
     processDocument(db, id)
       .catch((e) => console.error(`[documents] ${id} failed:`, e))
-      .finally(() => { running--; active.delete(id); pump(db); });
+      .finally(() => { running--; active.delete(id); finished.get(id)?.(); finished.delete(id); pump(db); });
   }
 }
 
@@ -100,7 +105,7 @@ export async function processDocument(db: Database, documentId: string) {
   const userId = doc.uploaded_by ?? config.localUserId;
   try {
     const ctx = await LedgerContext.load(db, doc.company_id);
-    const data = fs.readFileSync(path.join(config.uploadDir, doc.storage_key));
+    const data = await readDocumentFile(db, doc.storage_key);
     const kind = kindOf(doc.mime);
     const opts = doc.options ?? {};
 
@@ -299,7 +304,7 @@ async function aiClassifyLeftovers(db: Database, ctx: LedgerContext, bankLedgerI
 }
 
 // ---------------------------------------------------------------- Workings (AI)
-async function finishWorkings(db: Database, ctx: LedgerContext, doc: DocRow, content: unknown[], opts: DocOptions, userId: string) {
+async function finishWorkings(db: Database, ctx: LedgerContext, doc: DocRow, content: Part[], opts: DocOptions, userId: string) {
   const ledgers = await many<{ id: string; name: string; group: string }>(db,
     `SELECT l.id, l.name, g.name AS "group" FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id
       WHERE l.company_id = $1 AND l.is_active AND l.tax_component IS NULL ORDER BY l.name LIMIT 400`, [ctx.company.id]);
@@ -559,10 +564,30 @@ export async function deleteDocument(db: Database, companyId: string, documentId
   });
   // The same file can be uploaded to another company; keep it while any document still points at it.
   if (!(await maybeOne(db, `SELECT 1 FROM documents WHERE storage_key = $1`, [doc.storage_key]))) {
-    fs.rmSync(documentFilePath(doc.storage_key), { force: true });
+    if (config.vercel) await db.query(`DELETE FROM document_files WHERE storage_key = $1`, [doc.storage_key]);
+    else fs.rmSync(documentFilePath(doc.storage_key), { force: true });
   }
 }
 
 export function documentFilePath(storageKey: string) {
   return path.join(config.uploadDir, path.basename(storageKey));
+}
+
+/** Uploaded files live on disk on a computer; on Vercel, whose disk is emptied between requests, in the database. */
+async function saveDocumentFile(db: Db, key: string, data: Buffer) {
+  if (config.vercel) {
+    await db.query(`INSERT INTO document_files (storage_key, data) VALUES ($1, $2) ON CONFLICT (storage_key) DO NOTHING`, [key, data]);
+    return;
+  }
+  fs.mkdirSync(config.uploadDir, { recursive: true });
+  fs.writeFileSync(documentFilePath(key), data);
+}
+
+export async function readDocumentFile(db: Db, key: string): Promise<Buffer> {
+  if (config.vercel) {
+    const row = await maybeOne<{ data: Uint8Array }>(db, `SELECT data FROM document_files WHERE storage_key = $1`, [key]);
+    if (!row) throw notFound('Document file');
+    return Buffer.from(row.data);
+  }
+  return fs.readFileSync(documentFilePath(key));
 }

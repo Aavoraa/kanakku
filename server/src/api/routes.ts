@@ -9,13 +9,17 @@ import { complianceAlerts, complianceItems, complianceSettings, createTask, dele
 import { STATES, gstinState, isValidGstin } from '../lib/gstin';
 import { toMinor } from '../lib/money';
 import { createGroup, createItem, createLedger, createParty, listGroups, openingMinor, setOpeningBalance } from '../ledger/masters';
+import { cleanProfile } from '../ledger/invoice-details';
+import { invoiceForPrint } from '../reports/invoice';
+import { attachFiling, deleteFiling, filingFile, listFilings, uploadFiling } from '../compliance/filings';
+import { deleteGroup, deleteItem, deleteLedger, deleteParty, deleteVoucher, listRemovals } from '../ledger/remove';
 import { alterVoucher, correctionNote, postVoucher, previewVoucher, reverseVoucher, verifyChain, type Source } from '../ledger/post';
 import { balanceSheet, profitAndLoss, trialBalance } from '../reports/financials';
 import { ageing, daybook, ledgerStatement, openBills, voucherDetail } from '../reports/registers';
 import { gstSummary } from '../reports/gst';
 import { dashboard } from '../reports/dashboard';
 import { stockAsOf } from '../inventory/stock';
-import { acceptDocument, deleteDocument, documentFilePath, ingestDocument, rejectDocument, reprocessDocument, type DocOptions } from '../ai/documents';
+import { acceptDocument, deleteDocument, ingestDocument, readDocumentFile, rejectDocument, reprocessDocument, type DocOptions } from '../ai/documents';
 import { listEntries, postEntry, postReady, setSkipped, updateEntry } from '../ai/intake/entries';
 import { resolveParty } from '../ai/resolver';
 import { cancelSession, confirmSession, handleUtterance } from '../ai/voice/engine';
@@ -23,6 +27,7 @@ import { asLang } from '../ai/voice/i18n';
 import { requireUser } from '../auth/routes';
 import { isAdmin } from '../auth/auth';
 import { aiKeyStatus, removeAiKey, setAiKey } from '../ai/key';
+import { providerById } from '../ai/providers';
 import { listBackups, writeBackup } from '../db/backup';
 import { renameGroup, updateItem, updateLedger, updateParty } from '../ledger/alter';
 import { countCash, createBox, DENOMINATIONS, listBoxes, pettyCashBook, recordExpense, topUp, updateBox } from '../pettycash/service';
@@ -60,25 +65,39 @@ export function registerRoutes(app: FastifyInstance, db: Database) {
     // The demo has no administrator: the AI key would serve every visitor, and a backup holds every visitor's data.
     if (config.demo) throw new AppError('DEMO', 403, `You cannot ${what} on the demo.`);
     if (!await isAdmin(db, requireUser(req).id)) {
-      throw new AppError('FORBIDDEN', 403, `Only the administrator (the first account created on this computer) can ${what}.`);
+      throw new AppError('FORBIDDEN', 403, config.allowedEmails.length
+        ? `Only the administrator (${config.allowedEmails[0]}) can ${what}.`
+        : `Only the administrator (the first account created on this computer) can ${what}.`);
     }
   };
-  app.get('/api/v1/settings/ai-key', async (req: Req) => ({ ...aiKeyStatus(), canChange: await isAdmin(db, requireUser(req).id) }));
-  app.put('/api/v1/settings/ai-key', async (req: Req) => { await requireAdmin(req, 'change the AI key'); return setAiKey(body(req).apiKey); });
-  app.delete('/api/v1/settings/ai-key', async (req: Req) => { await requireAdmin(req, 'change the AI key'); return removeAiKey(); });
+  // On Vercel the key is a project setting (the app cannot save files there) and Neon keeps the database's history.
+  const notOnVercel = (what: string, instead: string) => {
+    if (config.vercel) throw new AppError('ON_VERCEL', 409, `The ${what} is not managed from the app on Vercel. ${instead}`);
+  };
+  const KEY_ON_VERCEL = 'Add the key in the Vercel project (Settings, Environment Variables): ANTHROPIC_API_KEY, or LEDGERAI_PROVIDER with LEDGERAI_API_KEY for another AI service. Then redeploy.';
+  const BACKUPS_ON_VERCEL = 'The database is on Neon, which keeps its history: restore from the Neon console (Branches, Restore).';
+  app.get('/api/v1/settings/ai-key', async (req: Req) => ({
+    ...aiKeyStatus(), canChange: !config.vercel && await isAdmin(db, requireUser(req).id),
+    setIn: config.hosted ? KEY_ON_VERCEL : config.demo ? 'AI is not available on the public demo: a key here would serve every visitor.' : null,
+  }));
+  app.put('/api/v1/settings/ai-key', async (req: Req) => { await requireAdmin(req, 'change the AI key'); notOnVercel('AI key', KEY_ON_VERCEL); return setAiKey(body(req)); });
+  app.delete('/api/v1/settings/ai-key', async (req: Req) => { await requireAdmin(req, 'change the AI key'); notOnVercel('AI key', KEY_ON_VERCEL); return removeAiKey(); });
 
   app.get('/api/v1/backups', async (req: Req) => {
     await requireAdmin(req, 'see backups');
+    notOnVercel('backup', BACKUPS_ON_VERCEL);
     const files = listBackups(config.backupDir).reverse();
     return { dir: config.backupDir, files: files.map((f) => ({ name: f, bytes: fs.statSync(path.join(config.backupDir, f)).size })) };
   });
   app.post('/api/v1/backups', async (req: Req) => {
     await requireAdmin(req, 'make backups');
+    notOnVercel('backup', BACKUPS_ON_VERCEL);
     const file = await writeBackup(db, config.backupDir);
     return { name: path.basename(file), bytes: fs.statSync(file).size };
   });
   app.get('/api/v1/backups/:name', async (req: Req, reply) => {
     await requireAdmin(req, 'download backups');
+    notOnVercel('backup', BACKUPS_ON_VERCEL);
     const name = req.params.name;
     if (!listBackups(config.backupDir).includes(name)) throw notFound('Backup');
     reply.header('Content-Type', 'application/gzip');
@@ -90,9 +109,11 @@ export function registerRoutes(app: FastifyInstance, db: Database) {
   app.get('/api/v1/status', async () => {
     const hasUsers = Boolean(await maybeOne(db, 'SELECT 1 FROM users LIMIT 1'));
     return {
-      app: 'Kannaku AI', aiEnabled: config.aiEnabled, model: config.model, today: todayIST(), states: STATES, hasUsers, demo: config.demo, demoLogin: config.demoLogin,
-      // Which database the demo uses (never its address), to check the Vercel setup from outside.
-      demoDatabase: config.demo ? (config.demoDatabase ? `postgres (${config.demoDatabase.variable})` : 'memory') : undefined,
+      app: 'Kannaku AI', aiEnabled: config.aiEnabled, model: config.model, aiProvider: providerById(config.aiProvider)?.label ?? config.aiProvider, today: todayIST(), states: STATES, hasUsers, demo: config.demo, demoLogin: config.demoLogin,
+      // Only the listed emails may sign up (the sign-in screen says so); never the list itself.
+      private: config.allowedEmails.length > 0,
+      // Which database Vercel uses (never its address), to check the setup from outside.
+      demoDatabase: config.vercel ? (config.demoDatabase ? `postgres (${config.demoDatabase.variable})` : 'memory') : undefined,
       // Before the first sign-up only: books already on this machine, which the first account will own.
       unclaimed: hasUsers ? [] : (await many<{ name: string }>(db, 'SELECT name FROM companies ORDER BY created_at')).map((r) => r.name),
     };
@@ -119,7 +140,9 @@ export function registerRoutes(app: FastifyInstance, db: Database) {
         throw invalid('Vouchers are already posted in that year; choose a year that has none yet');
       }
     }
+    const profile = b.profile !== undefined ? cleanProfile(b.profile) : undefined;
     if (b.name !== undefined) await db.query(`UPDATE companies SET name = $2 WHERE id = $1`, [c.id, b.name.trim().slice(0, 120)]);
+    if (profile !== undefined) await db.query(`UPDATE companies SET profile = $2 WHERE id = $1`, [c.id, JSON.stringify(profile)]);
     if (b.fyNumberingFrom !== undefined) await db.query(`UPDATE companies SET fy_numbering_from = $2 WHERE id = $1`, [c.id, b.fyNumberingFrom]);
     if (b.lockDate !== undefined) await db.query(`UPDATE companies SET lock_date = $2 WHERE id = $1`, [c.id, b.lockDate || null]);
     if (b.voiceLimit !== undefined) await db.query(`UPDATE companies SET voice_limit_minor = $2 WHERE id = $1`, [c.id, toMinor(b.voiceLimit)]);
@@ -137,6 +160,9 @@ export function registerRoutes(app: FastifyInstance, db: Database) {
   const P = '/api/v1/companies/:cid';
 
   app.get(`${P}/dashboard`, async (req: Req) => dashboard(db, (await company(req)).id));
+  // What prints on invoices: address, contact, bank details, logo and terms (Settings → Invoice details).
+  app.get(`${P}/profile`, async (req: Req) =>
+    (await one<{ profile: unknown }>(db, `SELECT profile FROM companies WHERE id = $1`, [(await company(req)).id])).profile ?? {});
 
   // ---------- Masters ----------
   app.get(`${P}/groups`, async (req: Req) => listGroups(db, (await company(req)).id));
@@ -163,7 +189,7 @@ export function registerRoutes(app: FastifyInstance, db: Database) {
     const c = await company(req);
     return many(db,
       `SELECT cp.id, cp.legal_name AS name, cp.gstin, cp.state_code AS "stateCode", cp.city, cp.phone, cp.credit_days AS "creditDays",
-              cp.status, cp.gst_reg_type AS "regType", l.id AS "ledgerId", g.name AS "groupName",
+              cp.status, cp.gst_reg_type AS "regType", cp.contact, l.id AS "ledgerId", g.name AS "groupName",
               CASE WHEN g.path ~ '*.sundry_debtors.*' THEN 'CUSTOMER' WHEN g.path ~ '*.sundry_creditors.*' THEN 'SUPPLIER' ELSE 'OTHER' END AS kind,
               COALESCE((SELECT SUM(e.amount_minor) FROM ledger_entries e WHERE e.ledger_id = l.id), 0)::bigint AS "balanceMinor"
          FROM counterparties cp JOIN ledgers l ON l.counterparty_id = cp.id JOIN ledger_groups g ON g.id = l.group_id
@@ -185,6 +211,11 @@ export function registerRoutes(app: FastifyInstance, db: Database) {
   // Altering masters (rename, change details, switch off / on).
   app.patch(`${P}/ledgers/:id`, async (req: Req) => updateLedger(db, (await company(req)).id, req.params.id, body(req), uid(req)));
   app.patch(`${P}/parties/:id`, async (req: Req) => updateParty(db, (await company(req)).id, req.params.id, body(req), uid(req)));
+  // Masters never used in an entry can be deleted; used ones are switched off instead.
+  app.delete(`${P}/parties/:id`, async (req: Req) => deleteParty(db, (await company(req)).id, req.params.id, uid(req)));
+  app.delete(`${P}/ledgers/:id`, async (req: Req) => deleteLedger(db, (await company(req)).id, req.params.id, uid(req)));
+  app.delete(`${P}/items/:id`, async (req: Req) => deleteItem(db, (await company(req)).id, req.params.id, uid(req)));
+  app.delete(`${P}/groups/:id`, async (req: Req) => deleteGroup(db, (await company(req)).id, req.params.id, uid(req)));
   app.patch(`${P}/items/:id`, async (req: Req) => updateItem(db, (await company(req)).id, req.params.id, body(req), uid(req)));
   app.patch(`${P}/groups/:id`, async (req: Req) => renameGroup(db, (await company(req)).id, req.params.id, body(req).name, uid(req)));
   app.get(`${P}/godowns`, async (req: Req) => many(db, `SELECT id, name, is_default AS "isDefault" FROM godowns WHERE company_id = $1 ORDER BY name`, [(await company(req)).id]));
@@ -203,11 +234,16 @@ export function registerRoutes(app: FastifyInstance, db: Database) {
     return daybook(db, c.id, date(req.query.from, today), date(req.query.to, today), { type: req.query.type, partyId: req.query.party });
   });
   app.get(`${P}/vouchers/:id`, async (req: Req) => voucherDetail(db, (await company(req)).id, req.params.id));
+  // Everything a printed invoice shows (Print on the voucher screen).
+  app.get(`${P}/vouchers/:id/invoice`, async (req: Req) => invoiceForPrint(db, (await company(req)).id, req.params.id));
   app.post(`${P}/vouchers/:id/reverse`, async (req: Req) => {
     const c = await company(req);
     const d = body(req).date;
     return reverseVoucher(db, c.id, req.params.id, { userId: uid(req), source: 'MANUAL', date: d === undefined || d === null || d === '' ? undefined : d });
   });
+  // Delete: an exact reversal on the same date, the pair hidden from lists and logged under Deleted entries.
+  app.post(`${P}/vouchers/:id/delete`, async (req: Req) => deleteVoucher(db, (await company(req)).id, req.params.id, { userId: uid(req), reason: body(req).reason }));
+  app.get(`${P}/vouchers/removed`, async (req: Req) => listRemovals(db, (await company(req)).id));
   // A sale or purchase in a closed period is corrected by a note; this prepares it (nothing is posted).
   app.get(`${P}/vouchers/:id/correction-note`, async (req: Req) => correctionNote(db, (await company(req)).id, req.params.id));
   app.post(`${P}/vouchers/:id/alter`, async (req: Req) => {
@@ -332,6 +368,38 @@ export function registerRoutes(app: FastifyInstance, db: Database) {
     registerKind: raw.registerKind === 'SALES' || raw.registerKind === 'PURCHASE' ? raw.registerKind : null,
     date: isIsoDate(raw.date) ? raw.date : null,
   });
+  // Filed returns and challans as proof on the compliance calendar (read by AI, matched, marked done).
+  app.post(`${P}/compliance/filings`, async (req: Req) => {
+    const c = await company(req);
+    const results: unknown[] = [];
+    const fields: Record<string, unknown> = {};
+    for await (const part of req.parts()) {
+      if (part.type === 'field') { fields[part.fieldname] = part.value; continue; }
+      const data = await part.toBuffer();
+      try {
+        results.push({ fileName: part.filename, ...(await uploadFiling(db, c.id, { name: part.filename, mime: part.mimetype, data }, uid(req), typeof fields.key === 'string' ? fields.key : null)) });
+      } catch (e) {
+        if (e instanceof AppError) results.push({ fileName: part.filename, error: { code: e.code, message: e.message, details: e.details } });
+        else throw e;
+      }
+    }
+    return results;
+  });
+  app.get(`${P}/compliance/filings`, async (req: Req) => listFilings(db, (await company(req)).id));
+  app.post(`${P}/compliance/filings/:id/attach`, async (req: Req) => {
+    const b = body(req);
+    if (typeof b.key !== 'string') throw invalid('Choose the return this file belongs to');
+    return attachFiling(db, (await company(req)).id, req.params.id, b.key, Boolean(b.markDone), uid(req));
+  });
+  app.get(`${P}/compliance/filings/:id/file`, async (req: Req, reply) => {
+    const f = await filingFile(db, (await company(req)).id, req.params.id);
+    reply.header('Content-Type', f.mime);
+    reply.header('Content-Disposition', `inline; filename="${f.fileName.replace(/[^\w.\- ]/g, '_')}"`);
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('Cache-Control', 'private, max-age=3600');
+    return reply.send(f.data);
+  });
+  app.delete(`${P}/compliance/filings/:id`, async (req: Req) => deleteFiling(db, (await company(req)).id, req.params.id));
   app.post(`${P}/documents`, async (req: Req) => {
     const c = await company(req);
     const results: unknown[] = [];
@@ -376,7 +444,7 @@ export function registerRoutes(app: FastifyInstance, db: Database) {
     // Spreadsheets download; PDFs and images show inline. nosniff stops a crafted upload being run as a page.
     reply.header('X-Content-Type-Options', 'nosniff');
     if (!/^(application\/pdf|image\/(jpeg|png|webp|gif))$/.test(d.mime)) reply.header('Content-Disposition', 'attachment');
-    return reply.send(fs.createReadStream(documentFilePath(d.storage_key)));
+    return reply.send(await readDocumentFile(db, d.storage_key));
   });
   app.post(`${P}/documents/:id/accept`, async (req: Req) => acceptDocument(db, (await company(req)).id, req.params.id, body(req), uid(req)));
   app.post(`${P}/documents/:id/reject`, async (req: Req) => { await rejectDocument(db, (await company(req)).id, req.params.id); return { ok: true }; });

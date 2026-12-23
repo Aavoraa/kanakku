@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 import Decimal from 'decimal.js';
-import type Anthropic from '@anthropic-ai/sdk';
 import { maybeOne, one, type Db, type Database } from '../../db/client';
 import { config } from '../../config';
 import { AppError } from '../../lib/errors';
@@ -15,7 +14,8 @@ import { partyOutstanding, ageing } from '../../reports/registers';
 import { bankBalance, cashBalance, typeTotal } from '../../reports/dashboard';
 import { gstSummary } from '../../reports/gst';
 import { profitAndLoss } from '../../reports/financials';
-import { claude, FALLBACK, loadPrompt, ModelStopped, wrapApiError } from '../anthropic';
+import { loadPrompt } from '../anthropic';
+import { toolCall } from '../model';
 import { voiceCandidates, type VoiceCandidates } from '../resolver';
 import { normalizeTranscript } from './normalize';
 import { groundRecordVoucher } from './grounding';
@@ -132,25 +132,9 @@ export async function handleUtterance(db: Database, companyId: string, req: Voic
     `</transcript>`,
   ].join('\n');
 
-  let call: { name: string; input: unknown };
-  try {
-    const resp = await claude().beta.messages.create({
-      model: config.model,
-      max_tokens: 4096,
-      ...FALLBACK,
-      output_config: { effort: 'low' },
-      system: [{ type: 'text', text: prompt.text, cache_control: { type: 'ephemeral' } }],
-      tools: VOICE_TOOLS,
-      tool_choice: { type: 'auto' },
-      messages: [{ role: 'user', content: contextBlock }],
-    });
-    if (resp.stop_reason === 'refusal' || resp.stop_reason === 'max_tokens') throw new ModelStopped(resp.stop_reason);
-    const calls = resp.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === 'tool_use');
-    if (calls.length !== 1) return keepAsking(turn, null, T.didntCatch);
-    call = { name: calls[0].name, input: normalizeToolInput(calls[0].input) };
-  } catch (e) {
-    wrapApiError(e);
-  }
+  const calls = await toolCall({ system: prompt.text, user: contextBlock, tools: VOICE_TOOLS, maxTokens: 4096 });
+  if (calls.length !== 1) return keepAsking(turn, null, T.didntCatch);
+  const call: { name: string; input: unknown } = { name: calls[0].name, input: normalizeToolInput(calls[0].input) };
 
   let response: VoiceResponse;
   let grounding: unknown = null;

@@ -10,7 +10,9 @@ import { LETTER_KEYS, NAV } from '../nav';
 import { fmtDate, inr, TYPE_LABEL } from '../format';
 
 interface Dash {
-  today: string; cashMinor: string; bankMinor: string; receivablesMinor: string; receivablesOver60Minor: string;
+  today: string; cashMinor: string; bankMinor: string;
+  /** Petty cash boxes, shown apart from the main cash: their total, how many are in use, how many need a top-up. */
+  pettyCash?: { totalMinor: string; boxes: number; low: number }; receivablesMinor: string; receivablesOver60Minor: string;
   payablesMinor: string; salesTodayMinor: string; salesMonthMinor: string; purchasesMonthMinor: string;
   gstPayableMonthMinor: string; pendingDocuments: number; months: MonthPoint[];
   recent: { id: string; voucherNo: string; date: string; voucherType: string; totalMinor: string; source: string; party: string | null }[];
@@ -26,8 +28,10 @@ export function Gateway() {
   const app = useApp();
   const [d, setD] = useState<Dash | null>(null);
   const [due, setDue] = useState<ComplianceAlerts | null>(null);
-  useEffect(() => { void api.get<Dash>(c('/dashboard')).then(setD).catch(() => {}); }, [app.dataVersion]);
-  useEffect(() => { void api.get<ComplianceAlerts>(c('/compliance/alerts')).then(setDue).catch(() => {}); }, [app.dataVersion]);
+  // Data entry does not see the business's figures: their Home is the entry buttons.
+  const figures = app.company.role !== 'DATA_ENTRY';
+  useEffect(() => { if (figures) void api.get<Dash>(c('/dashboard')).then(setD).catch(() => {}); }, [app.dataVersion, figures]);
+  useEffect(() => { if (figures) void api.get<ComplianceAlerts>(c('/compliance/alerts')).then(setDue).catch(() => {}); }, [app.dataVersion, figures]);
 
   // Single letters open pages, as on the old Gateway (D Day Book, T Trial Balance, ...).
   const keys: Record<string, (e: KeyboardEvent) => boolean | void> = {};
@@ -60,8 +64,14 @@ export function Gateway() {
         </div>
       </div>
 
+      {figures && <>
       <section className="kpis" aria-label="Key figures">
         {kpi('Cash in hand', 'cash', d?.cashMinor, null, () => app.go({ screen: 'ledger', params: { ledgerId: ledgerOf((l) => l.systemCode === 'CASH') } }))}
+        {(() => {
+          const p = d?.pettyCash;
+          const note = !d ? null : !p || p.boxes === 0 ? 'Not set up yet: click to start' : p.low > 0 ? `${p.low} box${p.low === 1 ? '' : 'es'} low: top up` : `${p.boxes} box${p.boxes === 1 ? '' : 'es'}`;
+          return kpi('Petty cash', 'petty', d ? p?.totalMinor ?? '0' : undefined, note, () => app.go({ screen: 'petty-cash' }), p && p.low > 0 ? 'attention' : undefined);
+        })()}
         {kpi('Bank balance', 'bank', d?.bankMinor, null, () => app.go({ screen: 'ledger', params: { ledgerId: ledgerOf((l) => l.isCashBank && l.systemCode !== 'CASH') } }))}
         {kpi('Receivables', 'arrowIn', d?.receivablesMinor, d ? `₹${inr(d.receivablesOver60Minor)} over 60 days` : null, () => app.go({ screen: 'ageing', params: { side: 'receivable' } }),
           d && BigInt(d.receivablesOver60Minor) > 0n ? 'attention' : undefined)}
@@ -105,6 +115,7 @@ export function Gateway() {
           )}
         </section>
       </div>
+      </>}
 
       <section className="card">
         <div className="card-head">

@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { useApp, type Route } from '../state';
-import { NAV } from '../nav';
+import { navFor } from '../nav';
 import { Modal } from './ui';
 
 interface Entry { label: string; sub: string; route: Route }
@@ -11,7 +11,7 @@ export function Palette({ onClose }: { onClose: () => void }) {
   const [q, setQ] = useState('');
   const [hi, setHi] = useState(0);
   const entries: Entry[] = useMemo(() => [
-    ...NAV.flatMap((g) => g.items.map((m) => ({ label: m.label, sub: [g.title ?? 'Go to', m.key].filter(Boolean).join(' · '), route: m.route }))),
+    ...navFor(app.company.role).flatMap((g) => g.items.map((m) => ({ label: m.label, sub: [g.title ?? 'Go to', m.key].filter(Boolean).join(' · '), route: m.route }))),
     ...(['CONTRA', 'CREDIT_NOTE', 'DEBIT_NOTE'] as const).map((t) => ({
       label: `New ${t.replace('_', ' ').toLowerCase()}`, sub: 'Voucher', route: { screen: 'voucher' as const, params: { type: t } },
     })),

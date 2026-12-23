@@ -1,6 +1,7 @@
 import { many, maybeOne, one, type Db } from '../db/client';
 import { notFound } from '../lib/errors';
 import { addDays, fyStart } from '../lib/dates';
+import { hiddenVouchers } from '../ledger/remove';
 
 export async function daybook(db: Db, companyId: string, from: string, to: string, opts: { type?: string; partyId?: string } = {}) {
   return many(db,
@@ -16,6 +17,7 @@ export async function daybook(db: Db, companyId: string, from: string, to: strin
        LEFT JOIN counterparties cp ON cp.id = v.counterparty_id
       WHERE v.company_id = $1 AND v.voucher_date BETWEEN $2 AND $3 AND t.base_type <> 'OPENING'
         AND ($4::text IS NULL OR t.base_type = $4) AND ($5::uuid IS NULL OR v.counterparty_id = $5)
+        AND v.id NOT IN (${hiddenVouchers('$1')})
       ORDER BY v.voucher_date, v.chain_seq`, [companyId, from, to, opts.type ?? null, opts.partyId ?? null]);
 }
 
@@ -29,7 +31,8 @@ export async function voucherDetail(db: Db, companyId: string, id: string) {
             v.posted_at AS "postedAt", v.input,
             (SELECT r.id FROM vouchers r WHERE r.reverses_voucher_id = v.id) AS "reversedById",
             (SELECT r.voucher_no FROM vouchers r WHERE r.reverses_voucher_id = v.id) AS "reversedByNo",
-            (SELECT o.voucher_no FROM vouchers o WHERE o.id = v.reverses_voucher_id) AS "reversesNo"
+            (SELECT o.voucher_no FROM vouchers o WHERE o.id = v.reverses_voucher_id) AS "reversesNo",
+            (SELECT x.cost_centre_id FROM voucher_cost_centres x WHERE x.voucher_id = v.id) AS "costCentreId"
        FROM vouchers v JOIN voucher_types t ON t.id = v.voucher_type_id
        LEFT JOIN counterparties cp ON cp.id = v.counterparty_id
       WHERE v.id = $1 AND v.company_id = $2`, [id, companyId]);
@@ -73,8 +76,8 @@ export async function ledgerStatement(db: Db, companyId: string, ledgerId: strin
        JOIN vouchers v ON v.id = e.voucher_id
        JOIN voucher_types t ON t.id = v.voucher_type_id
        LEFT JOIN bill_allocations b ON b.ledger_entry_id = e.id
-      WHERE e.ledger_id = $1 AND e.voucher_date BETWEEN $2 AND $3
-      ORDER BY e.voucher_date, v.chain_seq, e.line_no`, [ledgerId, from, to]);
+      WHERE e.ledger_id = $1 AND e.voucher_date BETWEEN $2 AND $3 AND e.voucher_id NOT IN (${hiddenVouchers('$4')})
+      ORDER BY e.voucher_date, v.chain_seq, e.line_no`, [ledgerId, from, to, companyId]);
   let running = opening.s;
   const lines = rows.map((r) => {
     running += r.amountMinor;

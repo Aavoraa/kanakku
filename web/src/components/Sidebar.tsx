@@ -1,12 +1,23 @@
 import { useEffect, useState } from 'react';
 import { api, c } from '../api';
 import { useApp } from '../state';
-import { NAV, isActive } from '../nav';
+import { navFor, isActive } from '../nav';
 import { Icon } from './Icon';
 
-/** Left navigation: every page, grouped, with its shortcut key and live counts. On a phone it slides in as a drawer. */
+const MINI_KEY = 'kannaku.nav';
+const loadMini = () => { try { return localStorage.getItem(MINI_KEY) === 'mini'; } catch { return false; } };
+
+/**
+ * Left navigation: every page, grouped, with its shortcut key and live counts. On a computer it can be minimized to
+ * a strip of icons (remembered per browser; each icon keeps its name as a tooltip). On a phone it slides in as a drawer.
+ */
 export function Sidebar({ open, onClose }: { open: boolean; onClose: () => void }) {
   const app = useApp();
+  const [mini, setMini] = useState(loadMini);
+  const toggleMini = () => setMini((m) => {
+    try { localStorage.setItem(MINI_KEY, m ? 'full' : 'mini'); } catch { /* storage blocked */ }
+    return !m;
+  });
   const [counts, setCounts] = useState<{ pendingDocuments: number; overdue: number; dueSoon: number } | null>(null);
   useEffect(() => {
     let live = true;
@@ -22,13 +33,13 @@ export function Sidebar({ open, onClose }: { open: boolean; onClose: () => void 
   return (
     <>
       <div className={`sidebar-scrim ${open ? 'show' : ''}`} onClick={onClose} aria-hidden />
-      <nav className={`sidebar ${open ? 'open' : ''}`} aria-label="Main">
+      <nav className={`sidebar ${open ? 'open' : ''} ${mini ? 'mini' : ''}`} aria-label="Main">
         <button className="brand" onClick={() => { app.open({ screen: 'gateway' }); onClose(); }} title="Home (Alt+H)">
           <span className="brand-mark" aria-hidden>K</span>
           <span className="brand-name">Kannaku <b>AI</b></span>
         </button>
         <div className="nav-scroll">
-          {NAV.map((g) => (
+          {navFor(app.company.role).map((g) => (
             <div key={g.title ?? 'top'} className="nav-group">
               {g.title && <div className="nav-title">{g.title}</div>}
               {g.items.map((it) => {
@@ -46,7 +57,13 @@ export function Sidebar({ open, onClose }: { open: boolean; onClose: () => void 
             </div>
           ))}
         </div>
-        <div className="sidebar-foot muted small">Letters open pages from Home · <kbd>Ctrl+K</kbd> finds anything</div>
+        <div className="sidebar-foot muted small">
+          <span className="foot-tip">Letters open pages from Home · <kbd>Ctrl+K</kbd> finds anything</span>
+          <button className="ghost mini-toggle" onClick={toggleMini} aria-pressed={mini}
+            aria-label={mini ? 'Expand the menu' : 'Minimize the menu'} title={mini ? 'Expand the menu' : 'Minimize the menu to icons'}>
+            <Icon name={mini ? 'expand' : 'collapse'} size={18} /><span className="mini-label">Minimize</span>
+          </button>
+        </div>
       </nav>
     </>
   );

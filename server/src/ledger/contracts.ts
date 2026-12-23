@@ -1,4 +1,5 @@
 import * as z from 'zod/v4';
+import { InvoiceDetails } from './invoice-details';
 
 const Uuid = z.string().regex(/^[0-9a-f-]{36}$/i, 'expected a uuid');
 const IsoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
@@ -54,6 +55,10 @@ export const VoucherInput = z.object({
   items: z.array(ItemLine).default([]),
   entries: z.array(EntryLine).default([]),
   narration: z.string().max(1000).nullish(),
+  /** Printed references (order, delivery, dispatch, e-invoice, ship-to, note); no effect on the books. */
+  invoice: InvoiceDetails.nullish(),
+  /** Project, branch or site (management reporting only; no effect on the books). */
+  costCentreId: Uuid.nullish(),
   confirmWarnings: z.boolean().default(false),
 });
 export type VoucherInput = z.infer<typeof VoucherInput>;

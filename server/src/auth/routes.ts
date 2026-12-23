@@ -5,6 +5,7 @@ import {
   addCompany, addDemo, changePassword, clearCookie, createSession, endSession, isAdmin, isDemoLogin, listSessions, login, memberships, readCookie,
   SESSION_COOKIE, sessionCookie, signOutOthers, signup, updateProfile, type User,
 } from './auth';
+import { beginSetup, confirmSetup, disableTwoStep, finishChallenge, hasTwoStep, renewBackupCodes, startChallenge, twoStepStatus } from './two-step';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const body = (req: FastifyRequest): any => (req.body as any) ?? {};
@@ -51,7 +52,25 @@ export function registerAuthRoutes(app: FastifyInstance, db: Database) {
   app.post('/api/v1/auth/login', async (req, reply) => {
     const b = body(req);
     const user = await login(db, b.email, b.password);
+    // With two-step sign-in on, a correct password only earns a short-lived ticket: the session waits for the code.
+    if (await hasTwoStep(db, user.id)) return { twoStep: true, ticket: await startChallenge(db, user.id) };
     return startSession(req, reply, user);
+  });
+
+  app.post('/api/v1/auth/login/code', async (req, reply) => {
+    const b = body(req);
+    const done = await finishChallenge(db, b.ticket, b.code);
+    return { ...(await startSession(req, reply, done.user)), usedBackup: done.usedBackup, backupCodesLeft: done.backupCodesLeft };
+  });
+
+  // ---------- Two-step sign-in (My profile) ----------
+  app.get('/api/v1/account/two-step', async (req) => twoStepStatus(db, requireUser(req).id));
+  app.post('/api/v1/account/two-step/setup', async (req) => beginSetup(db, ownAccount(req).id, body(req).password));
+  app.post('/api/v1/account/two-step/confirm', async (req) => confirmSetup(db, ownAccount(req).id, body(req).code, token(req)));
+  app.post('/api/v1/account/two-step/backup-codes', async (req) => renewBackupCodes(db, ownAccount(req).id, body(req).password));
+  app.post('/api/v1/account/two-step/disable', async (req) => {
+    const b = body(req);
+    return disableTwoStep(db, ownAccount(req).id, b.password, b.code);
   });
 
   app.post('/api/v1/auth/logout', async (req, reply) => {

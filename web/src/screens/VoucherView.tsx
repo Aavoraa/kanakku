@@ -4,8 +4,12 @@ import { useApp } from '../state';
 import { useKeys } from '../keys';
 import { ErrorBox, Kbd, Panel, ScreenHead } from '../components/ui';
 import { fmtDate, inr, pct, TYPE_LABEL } from '../format';
+import { deleteEntry } from '../components/EntryActions';
+import { RepeatDialog } from './Recurring';
+import { CostCentreTag } from './CostCentres';
 
 interface Detail {
+  costCentreId?: string | null;
   id: string; voucherNo: string; date: string; voucherType: string; typeName: string; totalMinor: string; source: string;
   narration: string | null; partyRefNo: string | null; partyRefDate: string | null; originalRef: string | null; placeOfSupply: string | null;
   reverseCharge: boolean; paymentMode: string | null; partyName: string | null; partyGstin: string | null;
@@ -16,13 +20,22 @@ interface Detail {
   inventory: { lineNo: number; itemName: string; uom: string; qty: string; unitCost: string | null; godown: string }[];
 }
 
+const INVOICE_LABELS: Record<string, string> = {
+  buyerOrderNo: "Buyer's order no.", buyerOrderDate: 'Order date', deliveryNote: 'Delivery note', deliveryNoteDate: 'Delivery note date',
+  dispatchDocNo: 'Dispatch doc no.', dispatchedThrough: 'Dispatched through', destination: 'Destination', paymentTerms: 'Terms of payment',
+  deliveryTerms: 'Terms of delivery', irn: 'e-Invoice IRN', ackNo: 'Ack no.', ackDate: 'Ack date', note: 'Invoice note',
+};
+
 export function VoucherView({ params }: { params: { id: string } }) {
   const app = useApp();
   const [v, setV] = useState<Detail | null>(null);
   const [error, setError] = useState<{ message: string } | null>(null);
+  const [repeat, setRepeat] = useState(false);
   useEffect(() => { void api.get<Detail>(c(`/vouchers/${params.id}`)).then(setV).catch((e) => setError({ message: String(e.message) })); }, [params.id, app.dataVersion]);
 
-  const canChange = v && !v.reversesVoucherId && !v.reversedById && v.voucherType !== 'OPENING';
+  // Editing, deleting and reversing posted entries is for owners and accountants (the server enforces it too).
+  const mayChange = app.company.role === 'OWNER' || app.company.role === 'ACCOUNTANT';
+  const canChange = mayChange && v && !v.reversesVoucherId && !v.reversedById && v.voucherType !== 'OPENING';
   // A sale or purchase in a closed (locked) period is corrected with a credit / debit note dated today, not reversed.
   const closedInvoice = Boolean(v && app.company.lockDate && v.date <= app.company.lockDate
     && ['SALES', 'PURCHASE', 'CREDIT_NOTE', 'DEBIT_NOTE'].includes(v.voucherType));
@@ -47,20 +60,34 @@ export function VoucherView({ params }: { params: { id: string } }) {
       setError({ message: e instanceof ApiError ? e.message : String(e) });
     }
   };
+  /** Delete: gone from the books and lists (an exact reversal on the same date), kept under Deleted entries. */
+  const remove = async () => {
+    if (!v || !canChange) return;
+    if (closedInvoice) { await offerNote(); return; }
+    if (await deleteEntry(app, { id: v.id, voucherNo: v.voucherNo, typeName: v.typeName })) app.back();
+  };
   const alter = () => {
     if (!v?.input || !canChange) return;
     if (closedInvoice) { void offerNote(); return; }
     app.go({ screen: 'voucher', params: { input: v.input, alterOf: v.id, alterNo: v.voucherNo } });
   };
-  useKeys({ 'Alt+X': () => { void reverse(); }, 'Alt+A': () => alter() });
+  useKeys({ 'Alt+X': () => { void reverse(); }, 'Alt+A': () => alter(), 'Alt+D': () => { void remove(); },
+    'Alt+P': () => { if (v && ['SALES', 'PURCHASE', 'CREDIT_NOTE', 'DEBIT_NOTE'].includes(v.voucherType)) app.go({ screen: 'invoice-print', params: { id: v.id } }); } });
 
   if (!v) return <div><ErrorBox error={error} /></div>;
   return (
     <div className="voucher-view">
       <ScreenHead title={`${v.typeName} No. ${v.voucherNo}`} sub={`${fmtDate(v.date)} · posted via ${v.source.toLowerCase()} · ₹${inr(v.totalMinor)}`}>
-        {canChange && v.input && <button onClick={alter}>Alter <Kbd>Alt+A</Kbd></button>}
-        {canChange && <button className="danger" onClick={() => void reverse()}>Reverse <Kbd>Alt+X</Kbd></button>}
+        {['SALES', 'PURCHASE', 'CREDIT_NOTE', 'DEBIT_NOTE'].includes(v.voucherType) && (
+          <button className="primary" onClick={() => app.go({ screen: 'invoice-print', params: { id: v.id } })}>{v.voucherType === 'PURCHASE' ? 'Print' : 'Print invoice'} <Kbd>Alt+P</Kbd></button>
+        )}
+        {canChange && v.input && <button onClick={alter}>Edit <Kbd>Alt+A</Kbd></button>}
+        {canChange && <button className="danger" onClick={() => void remove()}>Delete <Kbd>Alt+D</Kbd></button>}
+        {canChange && <button onClick={() => void reverse()} title="Post a visible mirror-image entry; both stay in the Day Book">Reverse <Kbd>Alt+X</Kbd></button>}
+        {canChange && v.input && v.voucherType !== 'OPENING' && <button onClick={() => setRepeat(true)} title="Post this again every month, quarter or year">Repeat</button>}
       </ScreenHead>
+      {repeat && <RepeatDialog voucherId={v.id} onClose={() => setRepeat(false)} />}
+      <CostCentreTag voucherId={v.id} value={v.costCentreId ?? null} />
       {v.reversedById && <div className="warn">This voucher was reversed by No. {v.reversedByNo}. <button className="link" onClick={() => app.replace({ screen: 'voucher-view', params: { id: v.reversedById! } })}>Open reversal</button></div>}
       {v.reversesVoucherId && <div className="warn">This is the reversal of No. {v.reversesNo}. <button className="link" onClick={() => app.replace({ screen: 'voucher-view', params: { id: v.reversesVoucherId! } })}>Open original</button></div>}
       <ErrorBox error={error} />
@@ -73,6 +100,12 @@ export function VoucherView({ params }: { params: { id: string } }) {
         {v.placeOfSupply && <><dt>Place of supply</dt><dd>{v.placeOfSupply} {app.status.states[v.placeOfSupply]}</dd></>}
         {v.reverseCharge && <><dt>Reverse charge</dt><dd>Yes</dd></>}
         {v.narration && <><dt>Narration</dt><dd>{v.narration}</dd></>}
+        {/* Order, delivery, dispatch and e-invoice references entered with the voucher. */}
+        {Object.entries(INVOICE_LABELS).map(([k, label]) => {
+          const val = (v.input?.invoice as Record<string, unknown> | undefined)?.[k];
+          return typeof val === 'string' && val ? <span key={k} style={{ display: 'contents' }}><dt>{label}</dt><dd className={k === 'irn' ? 'mono' : undefined}>{/^\d{4}-\d{2}-\d{2}$/.test(val) ? fmtDate(val) : val}</dd></span> : null;
+        })}
+        {v.input?.invoice?.shipTo?.name && <><dt>Ship to</dt><dd>{[v.input.invoice.shipTo.name, v.input.invoice.shipTo.address].filter(Boolean).join(', ')}</dd></>}
       </dl>
 
       <Panel title="Ledger entries">

@@ -25,6 +25,17 @@ export interface NotifyConfig {
   whatsapp: { on: boolean; to: string[]; token: string; phoneNumberId: string; template: string; language: string; apiVersion: string };
   /** sendUrl: the provider's send link with {to} and {message} where the number and text go (DLT IDs included). */
   sms: { on: boolean; to: string[]; sendUrl: string };
+  /** Payment reminders to customers, through the email and WhatsApp accounts above (see notify/payments.ts). */
+  payments: PaymentReminderConfig;
+}
+
+export interface PaymentReminderConfig {
+  on: boolean;                 // send by themselves each day (by hand works whenever a channel is set up)
+  afterDays: number;           // start this many days after a bill's due date
+  everyDays: number;           // then again at most this often per customer
+  minAmount: string;           // rupees: skip customers owing less
+  email: boolean; whatsapp: boolean;
+  template: string;            // the approved WhatsApp template for reminders
 }
 
 const DEFAULTS: NotifyConfig = {
@@ -32,12 +43,15 @@ const DEFAULTS: NotifyConfig = {
   email: { on: false, to: [], host: '', port: 587, secure: false, user: '', pass: '', from: '' },
   whatsapp: { on: false, to: [], token: '', phoneNumberId: '', template: 'kannaku_due_reminder', language: 'en', apiVersion: 'v24.0' },
   sms: { on: false, to: [], sendUrl: '' },
+  payments: { on: false, afterDays: 1, everyDays: 7, minAmount: '0', email: true, whatsapp: false, template: 'kannaku_payment_reminder' },
 };
 
 /** Texts to register with the providers, so the digest matches an approved template word for word. */
 export const TEMPLATES = {
   whatsapp: 'Kannaku AI reminder for {{1}}: {{2}}. Due: {{3}}. Open Kannaku AI for details.',
   sms: 'Kannaku AI: {#var#}: {#var#} overdue, {#var#} due soon. Next: {#var#} on {#var#}.',
+  /** WhatsApp Manager → Message templates → Utility. Variables: customer, business, amount, invoices, oldest due date. */
+  paymentWhatsapp: 'Dear {{1}}, this is a reminder from {{2}}: {{3}} is due on invoice(s) {{4}} (due since {{5}}). Please ignore this if you have already paid. Thank you.',
 };
 
 function merge(raw: unknown): NotifyConfig {
@@ -47,6 +61,7 @@ function merge(raw: unknown): NotifyConfig {
     email: { ...DEFAULTS.email, ...(r.email ?? {}) },
     whatsapp: { ...DEFAULTS.whatsapp, ...(r.whatsapp ?? {}) },
     sms: { ...DEFAULTS.sms, ...(r.sms ?? {}) },
+    payments: { ...DEFAULTS.payments, ...(r.payments ?? {}) },
   };
 }
 
@@ -64,12 +79,15 @@ export function publicConfig(c: NotifyConfig) {
     email: { ...c.email, pass: undefined, hasPass: Boolean(c.email.pass) },
     whatsapp: { ...c.whatsapp, token: undefined, hasToken: Boolean(c.whatsapp.token) },
     sms: { on: c.sms.on, to: c.sms.to, hasSendUrl: Boolean(c.sms.sendUrl), sendUrlHost: smsHost },
+    payments: c.payments,
+    // Whether each channel can send at all (its account details are saved), whatever the digest uses.
+    canEmail: Boolean(c.email.host && c.email.user && c.email.pass), canWhatsapp: Boolean(c.whatsapp.token && c.whatsapp.phoneNumberId),
   };
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 /** Mobile numbers with country code, digits only (91XXXXXXXXXX), as WhatsApp and SMS gateways expect. */
-const phone = (s: string) => {
+export const phone = (s: string) => {
   const d = s.replace(/[\s()+-]/g, '');
   if (/^\d{10}$/.test(d)) return `91${d}`;                  // an Indian 10-digit number
   if (!/^\d{11,15}$/.test(d)) throw invalid(`${s} is not a mobile number (include the country code, e.g. 91 98400 12345)`);
@@ -98,7 +116,17 @@ export async function saveConfig(db: Database, companyId: string, patch: Record<
     email: { ...cur.email, ...(p.email ?? {}), pass: p.email?.pass ? String(p.email.pass) : p.email?.clearPass ? '' : cur.email.pass },
     whatsapp: { ...cur.whatsapp, ...(p.whatsapp ?? {}), token: p.whatsapp?.token ? String(p.whatsapp.token).trim() : p.whatsapp?.clearToken ? '' : cur.whatsapp.token },
     sms: { ...cur.sms, ...(p.sms ?? {}), sendUrl: p.sms?.sendUrl ? String(p.sms.sendUrl).trim() : p.sms?.clearSendUrl ? '' : cur.sms.sendUrl },
+    payments: { ...cur.payments, ...(p.payments ?? {}) },
   });
+  const pr = next.payments;
+  pr.on = Boolean(pr.on); pr.email = Boolean(pr.email); pr.whatsapp = Boolean(pr.whatsapp);
+  pr.afterDays = Math.trunc(Number(pr.afterDays)); pr.everyDays = Math.trunc(Number(pr.everyDays));
+  if (!(pr.afterDays >= 0 && pr.afterDays <= 365)) throw invalid('Start reminders 0 to 365 days after the due date');
+  if (!(pr.everyDays >= 1 && pr.everyDays <= 90)) throw invalid('Repeat reminders every 1 to 90 days');
+  pr.minAmount = String(pr.minAmount ?? '0').replace(/[,\s₹]/g, '') || '0';
+  if (!/^\d{1,12}(\.\d{1,2})?$/.test(pr.minAmount)) throw invalid('Minimum amount must be a number of rupees');
+  if (!/^[a-z0-9_]{1,512}$/.test(pr.template)) throw invalid('Reminder template name: lower-case letters, digits and _ as approved in WhatsApp Manager');
+  if (pr.on && !pr.email && !pr.whatsapp) throw invalid('Choose email, WhatsApp or both for payment reminders');
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(next.sendAt)) throw invalid('Send time must look like 09:00');
   next.email.to = list(next.email.to);
   for (const a of next.email.to) if (!EMAIL_RE.test(a)) throw invalid(`${a} is not an email address`);
@@ -169,9 +197,9 @@ export function smsText(d: Digest) {
 // ---------- Senders (replaceable in tests) ----------
 
 export const senders = {
-  email: async (c: NotifyConfig['email'], to: string, subject: string, text: string) => {
+  email: async (c: NotifyConfig['email'], to: string, subject: string, text: string, attachments?: { filename: string; content: Buffer; contentType: string }[]) => {
     const transport = nodemailer.createTransport({ host: c.host, port: c.port, secure: c.secure, auth: { user: c.user, pass: c.pass }, connectionTimeout: 20_000 });
-    await transport.sendMail({ from: c.from || c.user, to, subject, text });
+    await transport.sendMail({ from: c.from || c.user, to, subject, text, attachments });
   },
   whatsapp: async (c: NotifyConfig['whatsapp'], to: string, params: string[]) => {
     const res = await fetch(`https://graph.facebook.com/${c.apiVersion}/${c.phoneNumberId}/messages`, {

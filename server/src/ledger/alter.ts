@@ -5,6 +5,7 @@ import { fromMinor, percentToPpm } from '../lib/money';
 import { normName } from '../lib/text';
 import { audit } from './post';
 import { groupByCode, REG_TYPES } from './masters';
+import { cleanContact } from './invoice-details';
 
 /**
  * Altering masters: ledgers, parties, stock items and groups.
@@ -66,11 +67,13 @@ export async function updateLedger(db: Database, companyId: string, ledgerId: st
 export interface PartyPatch {
   name?: string; kind?: 'CUSTOMER' | 'SUPPLIER'; gstin?: string | null; stateCode?: string | null; city?: string | null; phone?: string | null;
   creditDays?: number | string | null; regType?: string | null; active?: boolean;
+  /** Legal name, full address, email and usual ship-to; replaces the saved one when sent. */
+  contact?: unknown;
 }
 
 export async function updateParty(db: Database, companyId: string, partyId: string, p: PartyPatch, userId: string) {
-  const cp = await maybeOne<{ legal_name: string; gstin: string | null; state_code: string | null; city: string | null; phone: string | null; credit_days: number | null; gst_reg_type: string; status: string }>(db,
-    `SELECT legal_name, gstin, state_code, city, phone, credit_days, gst_reg_type, status FROM counterparties WHERE id = $1 AND company_id = $2`, [partyId, companyId]);
+  const cp = await maybeOne<{ legal_name: string; gstin: string | null; state_code: string | null; city: string | null; phone: string | null; credit_days: number | null; gst_reg_type: string; status: string; contact: unknown }>(db,
+    `SELECT legal_name, gstin, state_code, city, phone, credit_days, gst_reg_type, status, contact FROM counterparties WHERE id = $1 AND company_id = $2`, [partyId, companyId]);
   if (!cp) throw notFound('Party');
   const ledger = await one<{ id: string; group_id: string; path: string }>(db,
     `SELECT l.id, l.group_id, g.path::text AS path FROM ledgers l JOIN ledger_groups g ON g.id = l.group_id WHERE l.counterparty_id = $1`, [partyId]);
@@ -114,11 +117,12 @@ export async function updateParty(db: Database, companyId: string, partyId: stri
     name, gstin, stateCode, regType, creditDays, status, groupId,
     city: p.city === undefined ? cp.city : p.city?.trim() || null,
     phone: p.phone === undefined ? cp.phone : p.phone?.trim() || null,
+    contact: p.contact === undefined ? cp.contact : cleanContact(p.contact),
   };
   await db.transaction(async (tx) => {
     await tx.query(
-      `UPDATE counterparties SET legal_name = $2, norm_name = $3, gstin = $4, pan = $5, gst_reg_type = $6, state_code = $7, city = $8, phone = $9, credit_days = $10, status = $11 WHERE id = $1`,
-      [partyId, name, normName(name), gstin, gstin ? gstinPan(gstin) : null, regType, stateCode, next.city, next.phone, creditDays, status]);
+      `UPDATE counterparties SET legal_name = $2, norm_name = $3, gstin = $4, pan = $5, gst_reg_type = $6, state_code = $7, city = $8, phone = $9, credit_days = $10, status = $11, contact = $12 WHERE id = $1`,
+      [partyId, name, normName(name), gstin, gstin ? gstinPan(gstin) : null, regType, stateCode, next.city, next.phone, creditDays, status, JSON.stringify(next.contact ?? {})]);
     await tx.query(`UPDATE ledgers SET name = $2, norm_name = $3, group_id = $4, is_active = $5 WHERE id = $1`, [ledger.id, name, normName(name), groupId, status !== 'INACTIVE']);
     await audit(tx, companyId, userId, 'MANUAL', 'UPDATE', 'party', partyId,
       { name: cp.legal_name, gstin: cp.gstin, stateCode: cp.state_code, regType: cp.gst_reg_type, city: cp.city, phone: cp.phone, creditDays: cp.credit_days, status: cp.status, groupId: ledger.group_id }, next);

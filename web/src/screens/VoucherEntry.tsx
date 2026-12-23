@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, c, ApiError, type EntryLineInput, type ItemLineInput, type Posted, type Preview, type VoucherInput, type VoucherType } from '../api';
+import { api, c, ApiError, type EntryLineInput, type ItemLineInput, type InvoiceDetails, type Posted, type Preview, type VoucherInput, type VoucherType } from '../api';
 import { useApp } from '../state';
 import { useKeys } from '../keys';
 import { Picker, type Option } from '../components/Picker';
 import { ItemForm, LedgerForm, PartyForm } from '../components/QuickCreate';
 import { ErrorBox, Kbd, ScreenHead } from '../components/ui';
+import { compactDetails, InvoiceDetailsFields } from '../components/InvoiceFields';
 import { inr, multiplyAmount, pct, toMinor, fromMinor, TYPE_LABEL, uid } from '../format';
 
 const TRADING: VoucherType[] = ['SALES', 'PURCHASE', 'CREDIT_NOTE', 'DEBIT_NOTE'];
@@ -22,7 +23,11 @@ function defaultEntries(t: VoucherType): EntryRow[] {
   return [blankEntry('DR'), blankEntry('CR')];
 }
 
-export function VoucherEntry({ params }: { params?: { type?: VoucherType; input?: VoucherInput; alterOf?: string; alterNo?: string; docEntry?: { documentId: string; entryId: string; lineNo: number; note?: string } } }) {
+export function VoucherEntry({ params }: { params?: { type?: VoucherType; input?: VoucherInput; alterOf?: string; alterNo?: string; docEntry?: { documentId: string; entryId: string; lineNo: number; note?: string };
+  /** Save as a quotation / sales order instead of posting (id: changing an existing one). */
+  salesDoc?: { kind: 'QUOTATION' | 'SALES_ORDER'; id?: string; no?: string; validUntil?: string | null };
+  /** Posting this sale turns that quotation / order into its invoice. */
+  convertFrom?: { id: string; no: string } } }) {
   const app = useApp();
   const { masters, status } = app;
   const init = params?.input;
@@ -37,7 +42,13 @@ export function VoucherEntry({ params }: { params?: { type?: VoucherType; input?
   const [inclusive, setInclusive] = useState(init?.pricesIncludeTax ?? false);
   const [rcm, setRcm] = useState(init?.reverseCharge ?? false);
   const [narration, setNarration] = useState(init?.narration ?? '');
+  const [costCentre, setCostCentre] = useState(init?.costCentreId ?? '');
+  const [centres, setCentres] = useState<{ id: string; name: string; active: boolean }[]>([]);
+  useEffect(() => { void api.get<{ id: string; name: string; active: boolean }[]>(c('/cost-centres')).then(setCentres).catch(() => setCentres([])); }, []);
+  const [validUntil, setValidUntil] = useState(params?.salesDoc?.validUntil ?? '');
   // Sales, purchases and notes can be typed as Dr/Cr ledger lines instead of items (posted exactly as entered).
+  // Order, delivery, dispatch, e-invoice and ship-to references, printed on the invoice.
+  const [invoice, setInvoice] = useState<InvoiceDetails>(init?.invoice ?? {});
   const [manual, setManual] = useState(Boolean(init && !init.items?.length && init.entries?.length && TRADING.includes(init.voucherType as VoucherType)));
   const [items, setItems] = useState<ItemRow[]>(() => init?.items?.length ? init.items.map((i) => ({
     key: uid(), ref: i.itemId ? `item:${i.itemId}` : i.ledgerId ? `ledger:${i.ledgerId}` : null, description: i.description ?? '',
@@ -81,7 +92,7 @@ export function VoucherEntry({ params }: { params?: { type?: VoucherType; input?
 
   // ---------- build input ----------
   const buildInput = useCallback((confirmWarnings = false): VoucherInput | null => {
-    const base = { voucherType: type, date, narration: narration || null, confirmWarnings };
+    const base = { voucherType: type, date, narration: narration || null, costCentreId: costCentre || null, confirmWarnings };
     if (itemMode) {
       const lines: ItemLineInput[] = items.filter((r) => r.amount && toMinor(r.amount) !== null).map((r) => ({
         itemId: r.ref?.startsWith('item:') ? r.ref.slice(5) : null,
@@ -93,16 +104,16 @@ export function VoucherEntry({ params }: { params?: { type?: VoucherType; input?
       return {
         ...base, counterpartyId: partyId, paymentMode: mode, bankLedgerId: mode === 'BANK' ? bankId : null,
         partyRefNo: refNo || null, partyRefDate: refDate || null, originalRef: originalRef || null,
-        pricesIncludeTax: inclusive, reverseCharge: type === 'PURCHASE' && rcm, items: lines,
+        pricesIncludeTax: inclusive, reverseCharge: type === 'PURCHASE' && rcm, items: lines, invoice: compactDetails(invoice) ?? null,
       };
     }
     const lines: EntryLineInput[] = entries.filter((e) => e.ledgerId && e.amount && toMinor(e.amount)).map((e) => ({
       ledgerId: e.ledgerId!, side: e.side, amount: e.amount, billRef: e.billRef || null,
     }));
     if (lines.length < 2) return null;
-    if (trading) return { ...base, partyRefNo: refNo || null, partyRefDate: refDate || null, originalRef: originalRef || null, entries: lines };
+    if (trading) return { ...base, partyRefNo: refNo || null, partyRefDate: refDate || null, originalRef: originalRef || null, invoice: compactDetails(invoice) ?? null, entries: lines };
     return { ...base, entries: lines };
-  }, [type, date, narration, trading, itemMode, items, partyId, mode, bankId, refNo, refDate, originalRef, inclusive, rcm, entries]);
+  }, [type, date, narration, costCentre, trading, itemMode, items, partyId, mode, bankId, refNo, refDate, originalRef, inclusive, rcm, entries, invoice]);
 
   // A line with an amount that cannot be read ("55OO") would otherwise be left out of the voucher without a word.
   const badAmount = useMemo(() => {
@@ -138,13 +149,13 @@ export function VoucherEntry({ params }: { params?: { type?: VoucherType; input?
 
   const reset = (keepType = type) => {
     setPartyId(null); setRefNo(''); setRefDate(''); setOriginalRef(''); setNarration(''); setRcm(false);
-    setItems([blankItem()]); setEntries(defaultEntries(keepType)); setPreview(null); setError(null); setPendingWarnings(null);
+    setItems([blankItem()]); setEntries(defaultEntries(keepType)); setInvoice({}); setPreview(null); setError(null); setPendingWarnings(null);
     idem.current = uid();
     setTimeout(() => firstRef.current?.focus(), 30);
   };
 
   const switchType = (t: VoucherType) => {
-    if (params?.alterOf) return;
+    if (params?.alterOf || params?.salesDoc || params?.convertFrom) return;   // these stay sales
     setType(t);
     // Ledger lines start afresh: a sale's output-tax lines make no sense on a purchase or a payment.
     if (!TRADING.includes(t) || manual) setEntries(defaultEntries(t));
@@ -172,10 +183,28 @@ export function VoucherEntry({ params }: { params?: { type?: VoucherType; input?
     setBusy(true);
     try {
       let posted: Posted;
+      if (params?.salesDoc) {
+        // A quotation or order: saved with its own number, not posted to the books.
+        const { confirmWarnings: _cw, ...doc } = input;
+        const sd = params.salesDoc;
+        if (sd.id) await api.put(c(`/sales-docs/${sd.id}`), { input: doc, validUntil: validUntil || null });
+        const r = sd.id ? { docNo: sd.no } : await api.post<{ docNo: string }>(c('/sales-docs'), { kind: sd.kind, input: doc, validUntil: validUntil || null });
+        app.toast(`${sd.id ? 'Saved' : 'Created'} ${sd.kind === 'QUOTATION' ? 'quotation' : 'sales order'} ${r.docNo}`);
+        app.bumpData();
+        app.replace({ screen: 'sales-docs', params: { kind: sd.kind } });
+        return;
+      }
+      if (params?.convertFrom) {
+        posted = await api.post<Posted>(c(`/sales-docs/${params.convertFrom.id}/convert`), input);
+        app.toast(`Posted Sales No. ${posted.voucherNo} from ${params.convertFrom.no} · ₹${inr(posted.totalMinor)}`);
+        app.bumpData();
+        app.replace({ screen: 'voucher-view', params: { id: posted.id } });
+        return;
+      }
       if (params?.alterOf) {
         const r = await api.post<{ posted: Posted; reversal: Posted }>(c(`/vouchers/${params.alterOf}/alter`), input, { 'Idempotency-Key': idem.current });
         posted = r.posted;
-        app.toast(`Altered: original reversed (${TYPE_LABEL[r.reversal.voucherType]} ${r.reversal.voucherNo}), new ${TYPE_LABEL[posted.voucherType]} ${posted.voucherNo} posted`);
+        app.toast(`Saved: ${TYPE_LABEL[posted.voucherType]} ${posted.voucherNo} replaces ${params.alterNo}. The old version is under Deleted entries.`);
         app.bumpData();
         app.back();
         return;
@@ -242,7 +271,7 @@ export function VoucherEntry({ params }: { params?: { type?: VoucherType; input?
   const pickLine = (key: string, ref: string | null) => {
     if (ref?.startsWith('item:')) {
       const it = masters.items.find((i) => `item:${i.id}` === ref);
-      setItem(key, { ref, description: it?.name ?? '', gstRate: it?.gstRatePpm !== null && it?.gstRatePpm !== undefined ? String(it.gstRatePpm / 10_000) : '18', hsnSac: it?.hsnSac ?? '' });
+      setItem(key, { ref, gstRate: it?.gstRatePpm !== null && it?.gstRatePpm !== undefined ? String(it.gstRatePpm / 10_000) : '18', hsnSac: it?.hsnSac ?? '' });
     } else setItem(key, { ref });
   };
 
@@ -259,20 +288,23 @@ export function VoucherEntry({ params }: { params?: { type?: VoucherType; input?
   const addEntry = () => setEntries((rows) => [...rows, blankEntry(entryDiff > 0n ? 'CR' : 'DR')]);
 
   const party = masters.parties.find((p) => p.id === partyId);
-  const title = `${TYPE_LABEL[type]}${params?.alterOf ? ` · altering No. ${params.alterNo}` : ''}`;
+  const docLabel = params?.salesDoc ? (params.salesDoc.kind === 'QUOTATION' ? 'Quotation' : 'Sales order') : null;
+  const title = docLabel ? `${docLabel}${params?.salesDoc?.no ? ` ${params.salesDoc.no}` : ' · new'}`
+    : `${TYPE_LABEL[type]}${params?.alterOf ? ` · editing No. ${params.alterNo}` : ''}${params?.convertFrom ? ` · from ${params.convertFrom.no}` : ''}`;
 
   return (
     <div className="voucher" ref={formRef} onKeyDown={onFormKey}>
-      <ScreenHead title={title} sub={<>No. <em>auto</em> · {trading ? (sales ? 'Outward supply' : 'Inward supply') : 'Accounting voucher'}</>}>
+      <ScreenHead title={title} sub={docLabel ? 'Not posted to the books: it becomes a sales invoice when you convert it' : <>No. <em>auto</em> · {trading ? (sales ? 'Outward supply' : 'Inward supply') : 'Accounting voucher'}</>}>
+        {docLabel ? <label>Valid until <span className="opt">optional</span><input type="date" value={validUntil} onChange={(e) => setValidUntil(e.target.value)} /></label> : (
         <div className="type-switch" role="tablist" aria-label="Voucher type">
           {Object.entries(SWITCH).map(([k, t]) => (
             <button key={t} role="tab" aria-selected={t === type} className={t === type ? 'on' : ''} onClick={() => switchType(t)} disabled={Boolean(params?.alterOf) && t !== type}>
               <Kbd>{k}</Kbd> {TYPE_LABEL[t]}
             </button>
           ))}
-        </div>
+        </div>)}
       </ScreenHead>
-      {trading && (
+      {trading && !docLabel && (
         <div className="entry-mode" role="radiogroup" aria-label="How to enter this voucher">
           <button role="radio" aria-checked={!manual} className={!manual ? 'on' : ''} onClick={() => switchMode(false)}>Item invoice</button>
           <button role="radio" aria-checked={manual} className={manual ? 'on' : ''} onClick={() => switchMode(true)}>Manual Dr/Cr</button>
@@ -324,7 +356,10 @@ export function VoucherEntry({ params }: { params?: { type?: VoucherType; input?
                     <tr key={r.key}>
                       <td className="muted">{i + 1}</td>
                       <td className="w-item"><Picker options={lineOptions} value={r.ref} onChange={(id) => pickLine(r.key, id)} placeholder="Item or ledger · Alt+C new item"
-                        onCreate={(q) => setCreating({ kind: 'item', name: q, apply: (id) => pickLine(r.key, `item:${id}`) })} /></td>
+                        onCreate={(q) => setCreating({ kind: 'item', name: q, apply: (id) => pickLine(r.key, `item:${id}`) })} />
+                        {/* A second line printed under the item, e.g. "Core i5 8th Gen, 8GB RAM" or "(Monthly retainer)". */}
+                        {(r.ref || r.description) && <input className="line-detail" value={r.description === it?.name ? '' : r.description}
+                          onChange={(e) => setItem(r.key, { description: e.target.value })} placeholder={it ? 'Details printed under it (optional)' : 'Printed as the line, e.g. Brand and Growth Consulting (Monthly retainer)'} aria-label={`Line ${i + 1} details`} maxLength={500} />}</td>
                       <td className="w-num"><input className="num" value={r.qty} onChange={(e) => setItem(r.key, { qty: e.target.value })} inputMode="decimal" disabled={!it} placeholder={it ? it.uom : ''} /></td>
                       <td className="w-num"><input className="num" value={r.rate} onChange={(e) => setItem(r.key, { rate: e.target.value })} inputMode="decimal" /></td>
                       <td className="w-amt"><input className="num" value={r.amount} onChange={(e) => setItem(r.key, { amount: e.target.value, amountTouched: e.target.value !== '' })} inputMode="decimal" /></td>
@@ -363,7 +398,16 @@ export function VoucherEntry({ params }: { params?: { type?: VoucherType; input?
             </table>
           )}
 
+          {trading && <InvoiceDetailsFields value={invoice} onChange={setInvoice} sales={sales} />}
           <label className="narration">Narration<textarea rows={2} value={narration} onChange={(e) => setNarration(e.target.value)} /></label>
+          {centres.some((x) => x.active) && (
+            <label className="w-cc">Cost centre <span className="opt">optional</span>
+              <select value={costCentre} onChange={(e) => setCostCentre(e.target.value)}>
+                <option value="">None</option>
+                {centres.filter((x) => x.active || x.id === costCentre).map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+              </select>
+            </label>
+          )}
           {!trading && <p className="muted small">Pick a party with bill-wise tracking to allocate against an open bill. Leave the bill ref empty to post on account.</p>}
           {manual && trading && <p className="muted small">Lines on GST ledgers are counted in the GST summary at the ledger's rate. A party line with no bill ref becomes {note ? 'an adjustment against the invoice above' : "this invoice's bill"}.</p>}
           {itemMode && !partyId && mode === 'CREDIT' && <p className="muted small">Choose a party, or switch the mode to Cash for a counter sale.</p>}
@@ -400,7 +444,7 @@ export function VoucherEntry({ params }: { params?: { type?: VoucherType; input?
           )}
           <ErrorBox error={error} />
           <button className="primary post" onClick={() => void post()} disabled={busy}>
-            {params?.alterOf ? 'Reverse original & post' : 'Post voucher'} <Kbd>Ctrl+A</Kbd>
+            {docLabel ? `Save ${docLabel.toLowerCase()}` : params?.alterOf ? 'Save changes' : params?.convertFrom ? 'Post invoice' : 'Post voucher'} <Kbd>Ctrl+A</Kbd>
           </button>
         </aside>
       </div>

@@ -6,6 +6,7 @@ import { isValidGstin, gstinPan, gstinState } from '../lib/gstin';
 import { DEC_RE, fromMinor, percentToPpm, toMinor } from '../lib/money';
 import { normName } from '../lib/text';
 import { audit, postVoucher } from './post';
+import { cleanContact } from './invoice-details';
 
 type Nature = 'ASSET' | 'LIABILITY' | 'EQUITY' | 'INCOME' | 'EXPENSE';
 
@@ -154,6 +155,8 @@ export interface NewParty {
   creditDays?: number | null;
   openingBalance?: string | null;   // + receivable for customers / payable for suppliers
   status?: 'ACTIVE' | 'PROVISIONAL';
+  /** Legal name, full address, email and usual ship-to, printed on invoices. */
+  contact?: unknown;
   /** Only needed for parties that are not plain registered / unregistered businesses. */
   regType?: 'REGULAR' | 'COMPOSITION' | 'UNREGISTERED' | 'CONSUMER' | 'SEZ' | 'OVERSEAS' | null;
 }
@@ -175,13 +178,15 @@ export async function createParty(db: Database, companyId: string, p: NewParty, 
 
   if (p.regType && !REG_TYPES.has(p.regType)) throw invalid('Unknown GST registration type');
   const regType = p.regType || (gstin ? 'REGULAR' : 'UNREGISTERED');
+  const contact = cleanContact(p.contact);
   const group = await groupByCode(db, companyId, p.kind === 'CUSTOMER' ? 'SUNDRY_DEBTORS' : 'SUNDRY_CREDITORS');
   const result = await db.transaction(async (tx) => {
     const cp = await one<{ id: string }>(tx,
-      `INSERT INTO counterparties (company_id, legal_name, norm_name, gstin, pan, gst_reg_type, state_code, city, phone, credit_days, status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
+      `INSERT INTO counterparties (company_id, legal_name, norm_name, gstin, pan, gst_reg_type, state_code, city, phone, credit_days, status, contact)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
       [companyId, name, normName(name), gstin, gstin ? gstinPan(gstin) : null, regType,
-        gstin ? gstinState(gstin) : p.stateCode ?? null, p.city ?? null, p.phone ?? null, p.creditDays ?? null, p.status ?? 'ACTIVE']);
+        gstin ? gstinState(gstin) : p.stateCode ?? null, p.city ?? null, p.phone ?? null, p.creditDays ?? null, p.status ?? 'ACTIVE',
+        JSON.stringify(contact)]);
     const ledger = await one<{ id: string }>(tx,
       `INSERT INTO ledgers (company_id, group_id, name, norm_name, counterparty_id, bill_wise) VALUES ($1,$2,$3,$4,$5,true) RETURNING id`,
       [companyId, group.id, name, normName(name), cp.id]);

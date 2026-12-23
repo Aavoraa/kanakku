@@ -46,11 +46,27 @@ let companyId = '';
 export const setCompany = (id: string) => { companyId = id; };
 export const c = (path: string) => `/api/v1/companies/${companyId}${path}`;
 
-export interface Status { app: string; aiEnabled: boolean; model: string; today: string; states: Record<string, string>; hasUsers: boolean; unclaimed: string[]; demo?: boolean; demoLogin?: { email: string; password: string } | null }
+export interface Status { app: string; aiEnabled: boolean; model: string; aiProvider?: string; today: string; states: Record<string, string>; hasUsers: boolean; unclaimed: string[]; demo?: boolean; private?: boolean; demoLogin?: { email: string; password: string } | null }
 export interface User { id: string; email: string; name: string; phone: string | null }
 export interface Company { id: string; name: string; gstin: string | null; stateCode: string; booksFrom: string; lockDate: string | null; fyStartMonth: number; voiceLimitMinor: string; roundInvoice: boolean; role: string; autoPost?: boolean; autoPostLimitMinor?: string; fyNumberingFrom?: string | null }
 export interface Ledger { id: string; name: string; groupName: string; groupId: string; path: string; nature: string; systemCode: string | null; counterpartyId: string | null; billWise: boolean; taxComponent: string | null; taxDirection?: 'INPUT' | 'OUTPUT' | 'RCM_PAYABLE' | null; isCashBank: boolean; balanceMinor: string; isActive?: boolean }
-export interface Party { id: string; name: string; gstin: string | null; stateCode: string | null; city: string | null; phone: string | null; creditDays: number | null; status: string; ledgerId: string; groupName: string; kind: 'CUSTOMER' | 'SUPPLIER' | 'OTHER'; balanceMinor: string; regType?: string }
+/** A ship-to (consignee) address that differs from the bill-to party. */
+export interface ShipTo { name?: string; address?: string; pincode?: string; gstin?: string; stateCode?: string }
+/** What prints for a party beyond its name and GSTIN. */
+export interface PartyContact { legalName?: string; address?: string; pincode?: string; email?: string; noReminders?: boolean; shipTo?: ShipTo }
+/** What prints on the business's invoices (Settings → Invoice details). */
+export interface CompanyProfile {
+  address?: string; city?: string; pincode?: string; phone?: string; email?: string; website?: string; logo?: string;
+  bankAccountName?: string; bankName?: string; bankBranch?: string; bankAccountNo?: string; bankIfsc?: string;
+  invoiceNote?: string; declaration?: string; signatory?: string; footer?: string;
+}
+/** Per-voucher references printed in the invoice header. */
+export interface InvoiceDetails {
+  buyerOrderNo?: string; buyerOrderDate?: string; deliveryNote?: string; deliveryNoteDate?: string;
+  dispatchDocNo?: string; dispatchedThrough?: string; destination?: string; paymentTerms?: string; deliveryTerms?: string;
+  irn?: string; ackNo?: string; ackDate?: string; shipTo?: ShipTo; note?: string;
+}
+export interface Party { id: string; name: string; gstin: string | null; stateCode: string | null; city: string | null; phone: string | null; creditDays: number | null; status: string; ledgerId: string; groupName: string; kind: 'CUSTOMER' | 'SUPPLIER' | 'OTHER'; balanceMinor: string; regType?: string; contact?: PartyContact }
 export interface Item { id: string; name: string; hsnSac: string | null; gstRatePpm: number | null; valuation: string; uom: string; uomId: string; qtyOnHand: string; isActive?: boolean; allowNegative?: boolean }
 export interface Group { id: string; parentId: string | null; name: string; nature: string; systemCode: string | null; path: string }
 export interface Uom { id: string; symbol: string; uqc: string }
@@ -65,6 +81,7 @@ export interface EntryLineInput { ledgerId: string; side: 'DR' | 'CR'; amount: s
 export interface VoucherInput {
   voucherType: VoucherType | 'OPENING';
   date: string;
+  costCentreId?: string | null;
   counterpartyId?: string | null;
   paymentMode?: 'CREDIT' | 'CASH' | 'BANK';
   bankLedgerId?: string | null;
@@ -78,6 +95,7 @@ export interface VoucherInput {
   items?: ItemLineInput[];
   entries?: EntryLineInput[];
   narration?: string | null;
+  invoice?: InvoiceDetails | null;
   confirmWarnings?: boolean;
 }
 

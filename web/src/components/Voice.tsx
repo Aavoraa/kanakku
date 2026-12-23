@@ -528,7 +528,7 @@ export function VoicePanel({ open, onOpen, onClose, onWakeChange }: { open: bool
           <div className="chat-empty">
             <p className="muted small">{lang === 'tanglish' ? 'Enna pannanum nu sollunga, illa idhula onna tap pannunga:' : lang === 'ta' ? 'என்ன செய்ய வேண்டும் என்று சொல்லுங்கள், அல்லது ஒன்றைத் தட்டுங்கள்:' : 'Say what you need, or tap one of these:'}</p>
             {L.examples.map((x) => <button key={x} className="chip" onClick={() => byHand(x)} disabled={busy}>{x}</button>)}
-            <p className="muted small">What you say or type here is sent to Anthropic&rsquo;s Claude to understand it.</p>
+            <p className="muted small">What you say or type here is sent to {app.status.aiProvider ?? 'the AI service'} to understand it.</p>
           </div>
         )}
         {log.map((m) => (

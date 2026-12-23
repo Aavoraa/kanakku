@@ -7,6 +7,7 @@ import { fyStart, isIsoDate, todayIST } from '../lib/dates';
 import { createCompany } from '../ledger/masters';
 import { seedDemo, DEMO_COMPANY_NAME } from '../db/demo';
 import { config } from '../config';
+import { acceptInvites, assertEmailAllowed, emailAllowed, hasInvite } from './members';
 
 const scrypt = promisify(crypto.scrypt) as (pw: string, salt: Buffer, keylen: number, opts: crypto.ScryptOptions) => Promise<Buffer>;
 const SCRYPT = { N: 16384, r: 8, p: 1, keylen: 64 };
@@ -43,9 +44,12 @@ export async function createSession(db: Db, userId: string, userAgent: string | 
 
 export async function userForToken(db: Db, token: string | null): Promise<User | null> {
   if (!token) return null;
-  return maybeOne<User>(db,
+  const user = await maybeOne<User>(db,
     `SELECT u.id, u.email, u.name, u.phone FROM user_sessions s JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = $1 AND s.expires_at > now()`, [sha256(token)]);
+  // Taking an email off a private site's list (or removing an invited person) ends its access at once.
+  if (user && !(await emailAllowed(db, user.email))) return null;
+  return user;
 }
 
 export async function endSession(db: Db, token: string | null) {
@@ -63,6 +67,11 @@ export async function purgeExpiredSessions(db: Db) {
  */
 export async function isAdmin(db: Db, userId: string): Promise<boolean> {
   if (config.demo) return false;
+  // A private site names its administrator: the first allowed email, whoever signed up first.
+  if (config.allowedEmails.length) {
+    const u = await maybeOne<{ email: string }>(db, `SELECT email FROM users WHERE id = $1`, [userId]);
+    return u?.email === config.allowedEmails[0];
+  }
   const first = await maybeOne<{ id: string }>(db, `SELECT id FROM users ORDER BY created_at, id LIMIT 1`);
   return first?.id === userId;
 }
@@ -121,19 +130,28 @@ export interface SignupInput {
   email: string;
   phone?: string | null;
   password: string;
-  company: CompanyDetails;
+  company?: CompanyDetails;
   demo?: boolean;
 }
 
 /** Creates the account and its first company. The first account on a server also takes over books created before accounts existed. */
+/** On a private site only the listed emails may sign up or log in (removing one from the list locks that account out). */
+export function assertAllowed(email: string) {
+  if (config.allowedEmails.length && !config.allowedEmails.includes(email)) {
+    throw new AppError('NOT_ALLOWED', 403, 'This is a private site. Ask the administrator to add your email address.');
+  }
+}
+
 export async function signup(db: Database, s: SignupInput): Promise<{ user: User; companyId: string }> {
   // The body is JSON from anyone: a number or object where text belongs is a 422, not a crash on .trim().
   const email = typeof s.email === 'string' ? s.email.trim().toLowerCase() : '';
   if (typeof s.name !== 'string' || !s.name.trim()) throw invalid('Enter your name');
   if (!EMAIL_RE.test(email)) throw invalid('Enter a valid email address');
+  await assertEmailAllowed(db, email);
   if (typeof s.password !== 'string' || s.password.length < 8) throw invalid('Password must be at least 8 characters');
   if (s.phone && (typeof s.phone !== 'string' || !/^[+\d][\d\s-]{6,16}$/.test(s.phone.trim()))) throw invalid('Mobile number is not valid');
-  const company = validateCompany(s.company);
+  // Someone invited into a business may sign up without one of their own.
+  const company = s.company || !(await hasInvite(db, email)) ? validateCompany(s.company) : null;
   if (await maybeOne(db, `SELECT 1 FROM users WHERE email = $1`, [email])) {
     throw new AppError('EMAIL_TAKEN', 409, 'An account with this email already exists. Log in instead.');
   }
@@ -150,9 +168,11 @@ export async function signup(db: Database, s: SignupInput): Promise<{ user: User
       `INSERT INTO company_members (company_id, user_id, role)
        SELECT c.id, $1, 'OWNER' FROM companies c WHERE NOT EXISTS (SELECT 1 FROM company_members m WHERE m.company_id = c.id)`, [user.id]);
   }
-  const created = await addCompany(db, user.id, company);
-  if (s.demo) await addDemo(db, user.id);
-  return { user, companyId: created.id };
+  const created = company ? await addCompany(db, user.id, company) : null;
+  await acceptInvites(db, user.id, email);
+  if (s.demo && company) await addDemo(db, user.id);
+  const first = created ?? await one<{ id: string }>(db, `SELECT company_id AS id FROM company_members WHERE user_id = $1 ORDER BY created_at LIMIT 1`, [user.id]);
+  return { user, companyId: first.id };
 }
 
 export async function addCompany(db: Database, userId: string, details: CompanyDetails) {
@@ -187,6 +207,7 @@ export async function createDemoLogin(db: Database, demoLogin: { email: string; 
 export async function login(db: Db, emailRaw: unknown, password: unknown): Promise<User> {
   const email = typeof emailRaw === 'string' ? emailRaw.trim().toLowerCase() : '';
   checkLock(email);
+  await assertEmailAllowed(db, email);
   const row = await maybeOne<User & { password_hash: string }>(db,
     `SELECT id, email, name, phone, password_hash FROM users WHERE email = $1`, [email]);
   // Same message whether the email or the password was wrong.
@@ -195,6 +216,7 @@ export async function login(db: Db, emailRaw: unknown, password: unknown): Promi
     throw new AppError('BAD_LOGIN', 401, 'Email or password is incorrect.');
   }
   failures.delete(email);
+  await acceptInvites(db, row.id, row.email);
   await db.query(`UPDATE users SET last_login_at = now() WHERE id = $1`, [row.id]);
   await db.query(`DELETE FROM user_sessions WHERE user_id = $1 AND expires_at <= now()`, [row.id]);
   return { id: row.id, email: row.email, name: row.name, phone: row.phone };
@@ -203,7 +225,7 @@ export async function login(db: Db, emailRaw: unknown, password: unknown): Promi
 // ---------- Own account: profile, password, sessions ----------
 
 /** Checks the signed-in user's current password before a sensitive change, with the same lock-out as login. */
-async function confirmPassword(db: Db, userId: string, password: unknown) {
+export async function confirmPassword(db: Db, userId: string, password: unknown) {
   const row = await one<{ email: string; password_hash: string }>(db, `SELECT email, password_hash FROM users WHERE id = $1`, [userId]);
   checkLock(row.email);
   if (typeof password !== 'string' || !(await verifyPassword(password, row.password_hash))) {
@@ -226,6 +248,11 @@ export async function updateProfile(db: Db, userId: string, p: ProfilePatch): Pr
   const email = p.email === undefined ? cur.email : String(p.email).trim().toLowerCase();
   if (!EMAIL_RE.test(email)) throw invalid('Enter a valid email address');
   if (email !== cur.email) {
+    // On a private site the new email must be listed too, and no one may take over the administrator's address.
+    await assertEmailAllowed(db, email);
+    if (config.allowedEmails.length && email === config.allowedEmails[0]) {
+      throw new AppError('ADMIN_EMAIL', 403, "That is the administrator's email address. Use your own.");
+    }
     await confirmPassword(db, userId, p.currentPassword);
     if (await maybeOne(db, `SELECT 1 FROM users WHERE email = $1 AND id <> $2`, [email, userId])) {
       throw new AppError('EMAIL_TAKEN', 409, 'Another account already uses this email.');

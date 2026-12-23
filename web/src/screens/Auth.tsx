@@ -21,6 +21,7 @@ export function AuthScreen({ status, onAuthed }: { status: Status; onAuthed: OnA
           <p className="auth-note"><strong>This is a demo.</strong> Everything entered here, including accounts, is deleted
             every night. Do not enter real business or personal details.</p>
         )}
+        {status.private && <p className="auth-note">Private site: only email addresses added by the administrator can create an account.</p>}
         <div className="auth-tabs" role="tablist">
           <button role="tab" aria-selected={mode === 'login'} className={mode === 'login' ? 'on' : ''} onClick={() => setMode('login')}>Log in</button>
           <button role="tab" aria-selected={mode === 'signup'} className={mode === 'signup' ? 'on' : ''} onClick={() => setMode('signup')}>Create account</button>
@@ -47,18 +48,23 @@ function PasswordInput({ value, onChange, autoComplete, label, minLength }: { va
 
 type DemoLogin = { email: string; password: string } | null;
 
+type LoginReply = { user: User; twoStep?: undefined } | { twoStep: true; ticket: string };
+
 function LoginForm({ demoLogin, onAuthed, onSwitch }: { demoLogin: DemoLogin; onAuthed: OnAuthed; onSwitch: () => void }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [err, setErr] = useState<{ message: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [ticket, setTicket] = useState<string | null>(null);
   const submit = async (creds = { email, password }) => {
     setBusy(true); setErr(null);
     try {
-      const r = await api.post<{ user: User }>('/api/v1/auth/login', creds);
+      const r = await api.post<LoginReply>('/api/v1/auth/login', creds);
+      if (r.twoStep) { setTicket(r.ticket); setPassword(''); setBusy(false); return; }
       await onAuthed(r.user);
     } catch (e) { setErr({ message: e instanceof ApiError ? e.message : String(e) }); setBusy(false); }
   };
+  if (ticket) return <CodeStep ticket={ticket} onAuthed={onAuthed} onRestart={(message) => { setTicket(null); setErr(message ? { message } : null); }} />;
   return (
     <form className="auth-form" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
       {demoLogin && (
@@ -77,15 +83,62 @@ function LoginForm({ demoLogin, onAuthed, onSwitch }: { demoLogin: DemoLogin; on
   );
 }
 
+/** The second step of signing in: the 6-digit code from the authenticator app, or a backup code. */
+function CodeStep({ ticket, onAuthed, onRestart }: { ticket: string; onAuthed: OnAuthed; onRestart: (message?: string) => void }) {
+  const [code, setCode] = useState('');
+  const [backup, setBackup] = useState(false);
+  const [err, setErr] = useState<{ message: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const submit = async () => {
+    setBusy(true); setErr(null);
+    try {
+      const r = await api.post<{ user: User; usedBackup: boolean; backupCodesLeft: number }>('/api/v1/auth/login/code', { ticket, code });
+      if (r.usedBackup) {
+        window.alert(r.backupCodesLeft > 0
+          ? `Backup code used. You have ${r.backupCodesLeft} left. If your phone is lost, make new codes in My profile.`
+          : 'That was your last backup code. Make new ones in My profile, under Two-step sign-in.');
+      }
+      await onAuthed(r.user);
+    } catch (e) {
+      // A timed-out or used-up sign-in goes back to the password step with its message.
+      if (e instanceof ApiError && e.code === 'SIGN_IN_EXPIRED') { onRestart(e.message); return; }
+      setErr({ message: e instanceof ApiError ? e.message : String(e) }); setCode(''); setBusy(false);
+    }
+  };
+  return (
+    <form className="auth-form" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+      <div className="two-step-intro">
+        <strong>Two-step sign-in</strong>
+        <p className="auth-note">{backup
+          ? 'Type one of the backup codes you saved when you turned on two-step sign-in. Each works once.'
+          : 'Open your authenticator app and type the 6-digit code shown for Kannaku AI.'}</p>
+      </div>
+      <label>{backup ? 'Backup code' : 'Code'}
+        {backup
+          ? <input key="backup" value={code} onChange={(e) => setCode(e.target.value)} autoComplete="off" autoCapitalize="none" spellCheck={false} placeholder="abcd-efgh" required autoFocus className="code-input" />
+          : <input key="app" value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))} inputMode="numeric" autoComplete="one-time-code" pattern="\d{6}" placeholder="123456" required autoFocus className="code-input" />}
+      </label>
+      <ErrorBox error={err} />
+      <button type="submit" className="primary block" disabled={busy || (!backup && code.length !== 6)}>{busy ? 'Checking…' : 'Sign in'}</button>
+      <p className="auth-switch">
+        <button type="button" className="link" onClick={() => { setBackup((b) => !b); setCode(''); setErr(null); }}>{backup ? 'Use the code from the app' : 'Lost your phone? Use a backup code'}</button>
+        {' · '}
+        <button type="button" className="link" onClick={() => onRestart()}>Start again</button>
+      </p>
+    </form>
+  );
+}
+
 function SignupForm({ status, onAuthed, onSwitch }: { status: Status; onAuthed: OnAuthed; onSwitch: () => void }) {
   const [me, setMe] = useState({ name: '', email: '', phone: '', password: '', confirm: '' });
   const [company, setCompany] = useState<CompanyDetails>(() => blankCompany(status.today));
   const [demo, setDemo] = useState(Boolean(status.demo));
+  const [invited, setInvited] = useState(false);
   const [err, setErr] = useState<{ message: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const demoAlreadyHere = status.unclaimed.includes(DEMO);
   const mismatch = me.confirm.length > 0 && me.confirm !== me.password;
-  const ready = me.name.trim() && me.email && me.password.length >= 8 && me.password === me.confirm && companyReady(company);
+  const ready = me.name.trim() && me.email && me.password.length >= 8 && me.password === me.confirm && (invited || companyReady(company));
 
   const submit = async () => {
     if (!ready) return;
@@ -93,7 +146,7 @@ function SignupForm({ status, onAuthed, onSwitch }: { status: Status; onAuthed: 
     try {
       const r = await api.post<{ user: User; companyId: string }>('/api/v1/auth/signup', {
         name: me.name, email: me.email, phone: me.phone || null, password: me.password,
-        company: { ...company, gstin: company.gstin || null }, demo: demo && !demoAlreadyHere,
+        company: invited ? undefined : { ...company, gstin: company.gstin || null }, demo: !invited && demo && !demoAlreadyHere,
       });
       await onAuthed(r.user, r.companyId);
     } catch (e) { setErr({ message: e instanceof ApiError ? e.message : String(e) }); setBusy(false); }
@@ -115,15 +168,21 @@ function SignupForm({ status, onAuthed, onSwitch }: { status: Status; onAuthed: 
         </div>
       </fieldset>
 
-      <fieldset>
-        <legend>Your business</legend>
-        <CompanyFields value={company} onChange={setCompany} states={status.states} />
-      </fieldset>
+      <label className="check">
+        <input type="checkbox" checked={invited} onChange={(e) => setInvited(e.target.checked)} />
+        I was invited to a business (staff or accountant): I do not need books of my own
+      </label>
+      {!invited && (
+        <fieldset>
+          <legend>Your business</legend>
+          <CompanyFields value={company} onChange={setCompany} states={status.states} />
+        </fieldset>
+      )}
 
       {status.unclaimed.length > 0 && (
         <p className="auth-note">Books already on this computer will be added to your account: <strong>{status.unclaimed.join(', ')}</strong>.</p>
       )}
-      {!demoAlreadyHere && (
+      {!demoAlreadyHere && !invited && (
         <label className="check">
           <input type="checkbox" checked={demo} onChange={(e) => setDemo(e.target.checked)} />
           Also add a sample company ({DEMO}) with three months of entries to explore

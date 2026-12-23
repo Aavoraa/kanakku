@@ -3,6 +3,7 @@ import { api, ApiError, type User } from '../api';
 import { useApp } from '../state';
 import { ErrorBox, Panel, ScreenHead } from '../components/ui';
 import { fmtDate } from '../format';
+import { TwoStepPanel } from '../components/TwoStep';
 
 type Err = { message: string; details?: unknown } | null;
 const asErr = (e: unknown): Err => (e instanceof ApiError ? { message: e.message, details: e.details } : { message: String(e) });
@@ -15,6 +16,7 @@ export function Profile() {
       <div className="tile-grid">
         <Panel title="Your details"><Details /></Panel>
         <Password />
+        <TwoStepPanel />
         <Sessions />
       </div>
     </div>

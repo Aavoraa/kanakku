@@ -10,6 +10,8 @@ import { Gateway } from './screens/Gateway';
 import { VoucherEntry } from './screens/VoucherEntry';
 import { Daybook } from './screens/Daybook';
 import { VoucherView } from './screens/VoucherView';
+import { InvoicePrint } from './screens/InvoicePrint';
+import { Removed } from './screens/Removed';
 import { Ageing, BalanceSheet, GstSummary, LedgerStatement, ProfitLoss, StockSummary, TrialBalance } from './screens/Reports';
 import { Masters, Settings } from './screens/Masters';
 import { DocumentScreen, DocumentsQueue } from './screens/Documents';
@@ -20,6 +22,14 @@ import { AlertsBell } from './components/Alerts';
 import { Compliance } from './screens/Compliance';
 import { Profile } from './screens/Profile';
 import { PettyCash } from './screens/PettyCash';
+import { BankRec } from './screens/BankRec';
+import { Recurring } from './screens/Recurring';
+import { SalesDocs } from './screens/SalesDocs';
+import { GstReturns } from './screens/GstReturns';
+import { Budget, CashFlow } from './screens/Planning';
+import { CostCentres } from './screens/CostCentres';
+import { TallyImport } from './screens/TallyImport';
+import { Payroll } from './screens/Payroll';
 import { Assets } from './screens/Assets';
 import { Upkeep } from './screens/Upkeep';
 import { applyTheme, loadTheme, type Theme } from './theme';
@@ -32,6 +42,8 @@ function Screen({ route }: { route: Route }) {
     case 'voucher': return <VoucherEntry params={p} />;
     case 'daybook': return <Daybook params={p} />;
     case 'voucher-view': return <VoucherView params={p as { id: string }} />;
+    case 'invoice-print': return <InvoicePrint params={p as { id: string }} />;
+    case 'removed': return <Removed />;
     case 'tb': return <TrialBalance />;
     case 'pl': return <ProfitLoss />;
     case 'bs': return <BalanceSheet />;
@@ -46,6 +58,15 @@ function Screen({ route }: { route: Route }) {
     case 'compliance': return <Compliance />;
     case 'profile': return <Profile />;
     case 'petty-cash': return <PettyCash />;
+    case 'bank-rec': return <BankRec />;
+    case 'recurring': return <Recurring />;
+    case 'sales-docs': return <SalesDocs params={p} />;
+    case 'gst-returns': return <GstReturns params={p} />;
+    case 'cash-flow': return <CashFlow />;
+    case 'budget': return <Budget />;
+    case 'cost-centres': return <CostCentres />;
+    case 'tally': return <TallyImport />;
+    case 'payroll': return <Payroll params={p} />;
     case 'assets': return <Assets />;
     case 'upkeep': return <Upkeep />;
     default: return <Gateway />;
@@ -98,7 +119,7 @@ function Shell({ toasts }: { toasts: { id: number; msg: string; kind: string }[]
               <Icon name="mic" />{wake && <span className="wake-dot on" aria-label="Listening for Kannaku" />}
             </button>
             <button className={`ai-chip ${app.status.aiEnabled ? 'on' : 'off'}`} onClick={() => app.setAiKeyOpen(true)}
-              title={app.status.aiEnabled ? `AI on, model ${app.status.model}. Click to manage the API key` : 'Click to enter your Anthropic API key'}>
+              title={app.status.aiEnabled ? `AI on: ${app.status.aiProvider ?? 'AI'}, model ${app.status.model}. Click to manage the API key` : 'Click to enter an AI API key (Anthropic, OpenAI, Gemini, Groq, OpenRouter, …)'}>
               <Icon name="sparkle" size={15} /> AI {app.status.aiEnabled ? 'on' : 'off'}
             </button>
             <AlertsBell />
@@ -186,7 +207,7 @@ function UserMenu() {
           <button role="menuitem" onClick={() => { setOpen(false); app.open({ screen: 'settings' }); }}><span><Icon name="settings" size={15} /> Company settings</span></button>
           <hr />
           <div className="theme-switch" role="radiogroup" aria-label="Appearance">
-            {([['system', 'Auto', 'settings'], ['light', 'Light', 'sun'], ['dark', 'Dark', 'moon'], ['max', 'Max', 'sparkle']] as const).map(([t, label, icon]) => (
+            {([['system', 'Auto', 'settings'], ['light', 'Light', 'sun'], ['dark', 'Dark', 'moon']] as const).map(([t, label, icon]) => (
               <button key={t} role="radio" aria-checked={theme === t} className={theme === t ? 'on' : ''} onClick={() => pick(t)}><Icon name={icon} size={14} /> {label}</button>
             ))}
           </div>

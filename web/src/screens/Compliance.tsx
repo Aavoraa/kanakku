@@ -4,6 +4,7 @@ import { useApp } from '../state';
 import { Empty, ErrorBox, Panel, ScreenHead, Stat } from '../components/ui';
 import { addDays, fmtDate, fromMinor, inr } from '../format';
 import { Reminders } from '../components/Reminders';
+import { AttachFiling, FilingLinks, UploadFilings, type Filing } from '../components/Filings';
 import { desktopOn, desktopSupported, disableDesktop, dueText, enableDesktop } from '../notify';
 
 interface View { from: string; to: string; today: string; settings: ComplianceSettings; items: ComplianceItem[]; tasks: ComplianceTask[] }
@@ -30,6 +31,17 @@ export function Compliance() {
   const [err, setErr] = useState<Err>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showReminders, setShowReminders] = useState(false);
+  // Proof files (filed returns, challans) by calendar item.
+  const [files, setFiles] = useState<Map<string, Filing[]>>(new Map());
+  const loadFiles = useCallback(async () => {
+    try {
+      const list = await api.get<Filing[]>(c('/compliance/filings'));
+      const m = new Map<string, Filing[]>();
+      for (const f of list) if (f.key) m.set(f.key, [...(m.get(f.key) ?? []), f]);
+      setFiles(m);
+    } catch { /* proof links are extra; the calendar works without them */ }
+  }, []);
+  useEffect(() => { void loadFiles(); }, [loadFiles, app.dataVersion]);
   const to = addDays(start, 123);
 
   // Only the newest load may land, so a fast Earlier/Later never shows the new range with the old range's items.
@@ -43,7 +55,7 @@ export function Compliance() {
   }, [start, to]);
   useEffect(() => { void load(); }, [load, app.dataVersion]);
   /** Saved something: reload here and refresh the bell. */
-  const changed = async () => { await load(); app.bumpData(); };
+  const changed = async () => { await load(); await loadFiles(); app.bumpData(); };
 
   const attention = view?.items.filter((i) => i.status === 'OVERDUE' || i.status === 'DUE_SOON') ?? [];
   const upcoming = view?.items.filter((i) => i.status === 'UPCOMING') ?? [];
@@ -57,6 +69,7 @@ export function Compliance() {
         <button onClick={() => setStart(addDays(start, 91))}>Later →</button>
         <button onClick={() => setShowSettings((s) => !s)} aria-expanded={showSettings}>Which returns apply</button>
         <button onClick={() => setShowReminders((s) => !s)} aria-expanded={showReminders}>Email / WhatsApp / SMS reminders</button>
+        <UploadFilings onDone={changed} />
       </ScreenHead>
       <ErrorBox error={err} />
       {showSettings && view && <SettingsCard settings={view.settings} hasGstin={Boolean(app.company.gstin)} onSaved={changed} />}
@@ -76,13 +89,13 @@ export function Compliance() {
           <Stat label="Your reminders" value={view.tasks.length} />
         </section>
         <Panel title="Needs attention">
-          {attention.length === 0 ? <Empty>Nothing overdue or due soon in this period.</Empty> : <ItemList items={attention} onChanged={changed} />}
+          {attention.length === 0 ? <Empty>Nothing overdue or due soon in this period.</Empty> : <ItemList items={attention} files={files} onChanged={changed} />}
         </Panel>
         <Panel title="Coming up">
-          {upcoming.length === 0 ? <Empty>Nothing else falls due in this period.</Empty> : <ItemList items={upcoming} onChanged={changed} />}
+          {upcoming.length === 0 ? <Empty>Nothing else falls due in this period.</Empty> : <ItemList items={upcoming} files={files} onChanged={changed} />}
         </Panel>
         <Panel title="Done">
-          {done.length === 0 ? <Empty>Nothing marked filed or done in this period yet.</Empty> : <ItemList items={done} onChanged={changed} />}
+          {done.length === 0 ? <Empty>Nothing marked filed or done in this period yet.</Empty> : <ItemList items={done} files={files} onChanged={changed} />}
         </Panel>
         <Panel title="Your reminders">
           <p className="muted small">Workings, calculations, adjustments and anything else with a date: they show in the bell and on this calendar.</p>
@@ -99,16 +112,16 @@ function statusText(i: ComplianceItem) {
   return dueText(i);
 }
 
-function ItemList({ items, onChanged }: { items: ComplianceItem[]; onChanged: () => Promise<void> }) {
+function ItemList({ items, files, onChanged }: { items: ComplianceItem[]; files: Map<string, Filing[]>; onChanged: () => Promise<void> }) {
   return (
     <table className="list compliance-list">
       <thead><tr><th>Due</th><th>What</th><th>Period</th><th>Status</th><th className="num">Amount ₹</th><th /></tr></thead>
-      <tbody>{items.map((i) => <ItemRow key={i.key} item={i} onChanged={onChanged} />)}</tbody>
+      <tbody>{items.map((i) => <ItemRow key={i.key} item={i} files={files.get(i.key) ?? []} onChanged={onChanged} />)}</tbody>
     </table>
   );
 }
 
-function ItemRow({ item: i, onChanged }: { item: ComplianceItem; onChanged: () => Promise<void> }) {
+function ItemRow({ item: i, files, onChanged }: { item: ComplianceItem; files: Filing[]; onChanged: () => Promise<void> }) {
   const app = useApp();
   const [mode, setMode] = useState<null | 'done' | 'due'>(null);
   const [err, setErr] = useState<Err>(null);
@@ -125,17 +138,22 @@ function ItemRow({ item: i, onChanged }: { item: ComplianceItem; onChanged: () =
         <td className="nowrap">{fmtDate(i.due)}{i.extended && <span className="tag" title={`Statutory date ${fmtDate(i.dueDate)}`}>extended</span>}</td>
         <td>{i.title}<span className="tag">{i.category === 'TASK' ? (i.taskCategory ?? 'Reminder').toLowerCase() : CATEGORY_LABEL[i.category]}</span>{i.kind === 'ASSET' && <button className="link small" onClick={() => app.go({ screen: 'assets' })}>asset</button>}
           {i.record?.reference && <div className="muted small">Ref {i.record.reference}</div>}
-          {(i.record?.notes || i.notes) && <div className="muted small">{i.record?.notes ?? i.notes}</div>}</td>
+          {(i.record?.notes || i.notes) && <div className="muted small">{i.record?.notes ?? i.notes}</div>}
+          <FilingLinks files={files} /></td>
         <td className="nowrap">{i.periodLabel}</td>
         <td><span className={`status cmp-st-${i.status.toLowerCase()}`}>{statusText(i)}</span></td>
         <td className="num">{amount !== null && amount !== undefined ? inr(amount) : ''}
           {i.record?.amountMinor == null && i.estimateMinor !== null && <div className="muted small">from the books</div>}</td>
         <td className="nowrap row-actions">
           {i.status === 'DONE'
-            ? <button disabled={busy} onClick={() => { if (window.confirm('Mark this as not done? The filing details will be cleared.')) void save({ doneOn: null, reference: null, amount: null, notes: null }); }}>Undo</button>
+            ? <>
+              {i.category !== 'TASK' && i.kind !== 'ASSET' && <AttachFiling itemKey={i.key} onDone={onChanged} />}
+              <button disabled={busy} onClick={() => { if (window.confirm('Mark this as not done? The filing details will be cleared.')) void save({ doneOn: null, reference: null, amount: null, notes: null }); }}>Undo</button>
+            </>
             : <>
               <button className="primary" onClick={() => setMode(mode === 'done' ? null : 'done')}>Mark done</button>
               <button onClick={() => setMode(mode === 'due' ? null : 'due')}>Change due date</button>
+              {i.category !== 'TASK' && i.kind !== 'ASSET' && <AttachFiling itemKey={i.key} onDone={onChanged} />}
             </>}
         </td>
       </tr>

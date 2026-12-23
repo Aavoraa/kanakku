@@ -1,10 +1,13 @@
 import { useEffect, useState } from 'react';
+import { People } from '../components/People';
 import { api, c, ApiError, type Group, type Item, type Ledger, type Party } from '../api';
 import { useApp } from '../state';
 import { useKeys } from '../keys';
 import { ItemForm, LedgerForm, PartyForm } from '../components/QuickCreate';
 import { EditGroup, EditItem, EditLedger, EditParty } from '../components/EditMasters';
 import { ErrorBox, Kbd, Panel, ScreenHead } from '../components/ui';
+import { InvoiceProfilePanel } from '../components/InvoiceFields';
+import { deleteMaster } from '../components/EntryActions';
 import { drcr, fyStart, inr, pct } from '../format';
 
 type Tab = 'parties' | 'ledgers' | 'items' | 'groups';
@@ -65,7 +68,8 @@ export function Masters() {
               <td>{p.kind === 'CUSTOMER' ? 'Customer' : p.kind === 'SUPPLIER' ? 'Supplier' : p.groupName}</td>
               <td className="mono">{p.gstin ?? <span className="muted">unregistered</span>}</td><td>{p.city}</td>
               <td className="num">{p.creditDays ?? ''}</td><td className="num">{drcr(p.balanceMinor)}</td>
-              <td><button onClick={(e) => alter(e, { party: p })}>Alter</button></td>
+              <td className="row-actions"><button onClick={(e) => alter(e, { party: p })}>Alter</button>
+                <button className="danger" onClick={(e) => { e.stopPropagation(); void deleteMaster(app, 'parties', p.id, p.name); }}>Delete</button></td>
             </tr>
           ))}</tbody>
         </table>
@@ -76,7 +80,8 @@ export function Masters() {
           <tbody>{masters.ledgers.filter((l) => !l.counterpartyId && (showOff || l.isActive !== false) && (!f || l.name.toLowerCase().includes(f) || l.groupName.toLowerCase().includes(f))).map((l) => (
             <tr key={l.id} tabIndex={0} className={l.isActive === false ? 'switched-off' : ''} onClick={() => open(l.id)} onKeyDown={(e) => { if (e.key === 'Enter') open(l.id); }}>
               <td>{l.name}{l.systemCode && <small className="tag">system</small>}{l.isActive === false && <small className="tag">switched off</small>}</td><td>{l.groupName}</td><td className="num">{drcr(l.balanceMinor)}</td>
-              <td>{!l.taxComponent && <button onClick={(e) => alter(e, { ledger: l })}>Alter</button>}</td>
+              <td className="row-actions">{!l.taxComponent && <button onClick={(e) => alter(e, { ledger: l })}>Alter</button>}
+                {!l.taxComponent && !l.systemCode && <button className="danger" onClick={(e) => { e.stopPropagation(); void deleteMaster(app, 'ledgers', l.id, l.name); }}>Delete</button>}</td>
             </tr>
           ))}</tbody>
         </table>
@@ -88,7 +93,8 @@ export function Masters() {
             <tr key={i.id} className={i.isActive === false ? 'switched-off' : ''}>
               <td>{i.name}{i.isActive === false && <small className="tag">switched off</small>}</td><td>{i.uom}</td><td>{i.hsnSac ?? '—'}</td><td>{pct(i.gstRatePpm)}</td>
               <td>{i.valuation === 'FIFO' ? 'FIFO' : 'Wtd. avg.'}</td><td className="num">{Number(i.qtyOnHand)}</td>
-              <td><button onClick={(e) => alter(e, { item: i })}>Alter</button></td>
+              <td className="row-actions"><button onClick={(e) => alter(e, { item: i })}>Alter</button>
+                <button className="danger" onClick={(e) => { e.stopPropagation(); void deleteMaster(app, 'items', i.id, i.name); }}>Delete</button></td>
             </tr>
           ))}</tbody>
         </table>
@@ -125,7 +131,8 @@ function Groups({ filter }: { filter: string }) {
         <thead><tr><th>Group</th><th>Nature</th><th /></tr></thead>
         <tbody>{app.masters.groups.filter((g) => !filter || g.name.toLowerCase().includes(filter)).map((g) => (
           <tr key={g.id}><td style={{ paddingLeft: `${0.6 + (g.path.split('.').length - 1) * 1.2}rem` }}>{g.name}{g.systemCode && <small className="tag">standard</small>}</td><td>{g.nature.toLowerCase()}</td>
-            <td>{!g.systemCode && <button onClick={() => setRenaming(g)}>Rename</button>}</td></tr>
+            <td className="row-actions">{!g.systemCode && <><button onClick={() => setRenaming(g)}>Rename</button>
+              <button className="danger" onClick={() => void deleteMaster(app, 'groups', g.id, g.name)}>Delete</button></>}</td></tr>
         ))}</tbody>
       </table>
       {renaming && <EditGroup group={renaming} onClose={() => setRenaming(null)} />}
@@ -211,6 +218,8 @@ export function Settings() {
         <Backups />
       </div>
       </div>
+      {co.role === 'OWNER' && <div className="tile-grid"><People /></div>}
+      <InvoiceProfilePanel />
     </div>
   );
 }

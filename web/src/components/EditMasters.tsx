@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { api, c, ApiError, type Group, type Item, type Ledger, type Party } from '../api';
+import { api, c, ApiError, type Group, type Item, type Ledger, type Party, type PartyContact } from '../api';
+import { compactDetails, ContactFields } from './InvoiceFields';
 import { useApp } from '../state';
 import { ErrorBox, Modal } from './ui';
 
@@ -37,11 +38,12 @@ export function EditParty({ party: p, onClose }: { party: Party; onClose: () => 
     name: p.name, kind: p.kind === 'SUPPLIER' ? 'SUPPLIER' : 'CUSTOMER', gstin: p.gstin ?? '', stateCode: p.stateCode ?? '', city: p.city ?? '',
     phone: p.phone ?? '', creditDays: p.creditDays === null ? '' : String(p.creditDays), regType: p.regType ?? '',
   });
+  const [contact, setContact] = useState<PartyContact>(p.contact ?? {});
   const { err, busy, save } = useSave(`/parties/${p.id}`, onClose);
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
   const submit = () => save({
     name: f.name, kind: p.kind === 'OTHER' ? undefined : f.kind, gstin: f.gstin || null, stateCode: f.stateCode || null, city: f.city, phone: f.phone,
-    creditDays: f.creditDays === '' ? null : f.creditDays, regType: f.regType || null,
+    creditDays: f.creditDays === '' ? null : f.creditDays, regType: f.regType || null, contact: compactDetails(contact) ?? {},
   }, `Saved ${f.name}`);
   return (
     <Modal title={`Alter party: ${p.name}`} onClose={onClose}>
@@ -70,6 +72,7 @@ export function EditParty({ party: p, onClose }: { party: Party; onClose: () => 
         <label>City<input value={f.city} onChange={set('city')} /></label>
         <label>Phone<input value={f.phone} onChange={set('phone')} /></label>
         <label>Credit days<input value={f.creditDays} onChange={set('creditDays')} inputMode="numeric" /></label>
+        <ContactFields value={contact} onChange={setContact} />
         <ActiveToggle active={p.status !== 'INACTIVE'} busy={busy} label={p.name} onToggle={(on) => void save({ active: on }, on ? `${p.name} switched on` : `${p.name} switched off`)} />
         <p className="muted small span-2">The new name shows on every voucher already posted for this party.</p>
         <ErrorBox error={err} />

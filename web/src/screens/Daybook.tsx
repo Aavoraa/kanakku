@@ -4,6 +4,8 @@ import { useApp } from '../state';
 import { useKeys, isTyping } from '../keys';
 import { Empty, ErrorBox, Kbd, ScreenHead, Stat } from '../components/ui';
 import { fmtDate, inr, TYPE_LABEL } from '../format';
+import { deleteEntry, editEntry } from '../components/EntryActions';
+import { NewEntryMenu } from '../components/NewEntryMenu';
 
 interface Row {
   id: string; voucherNo: string; date: string; voucherType: string; typeName: string; totalMinor: string; source: string;
@@ -58,7 +60,7 @@ export function Daybook({ params }: { params?: { from?: string; to?: string; typ
 
   return (
     <div>
-      <ScreenHead title="Day Book" sub={`${fmtDate(from)} to ${fmtDate(to)} · ${rows ? `${rows.length} vouchers` : 'loading…'}`}>
+      <ScreenHead exportable title="Day Book" sub={`${fmtDate(from)} to ${fmtDate(to)} · ${rows ? `${rows.length} vouchers` : 'loading…'}`}>
         <label><span>From <Kbd>F2</Kbd></span><input ref={fromRef} type="date" value={from} onChange={(e) => setFrom(e.target.value)} /></label>
         <label>To<input type="date" value={to} onChange={(e) => setTo(e.target.value)} /></label>
         <label>Type
@@ -67,6 +69,8 @@ export function Daybook({ params }: { params?: { from?: string; to?: string; typ
             {Object.entries(TYPE_LABEL).filter(([k]) => k !== 'OPENING').map(([k, v]) => <option key={k} value={k}>{v}</option>)}
           </select>
         </label>
+        <button onClick={() => app.go({ screen: 'removed' })}>Deleted entries</button>
+        <NewEntryMenu />
       </ScreenHead>
       {rows && rows.length > 0 && (
         <section className="tiles" aria-label="Summary">
@@ -79,9 +83,9 @@ export function Daybook({ params }: { params?: { from?: string; to?: string; typ
         </section>
       )}
       <ErrorBox error={err} />
-      {err ? null : rows && rows.length === 0 ? <Empty>No vouchers in this period. Press <Kbd>F8</Kbd> to record a sale.</Empty> : (
+      {err ? null : rows && rows.length === 0 ? <Empty>No vouchers in this period.<div className="empty-actions"><NewEntryMenu label="Make an entry" /></div><div className="muted small">Or press <Kbd>F8</Kbd> for a sale, <Kbd>F9</Kbd> purchase, <Kbd>F6</Kbd> receipt, <Kbd>F5</Kbd> payment.</div></Empty> : (
         <table className="list selectable">
-          <thead><tr><th>Date</th><th>Particulars</th><th>Type</th><th>No.</th><th className="num">Amount ₹</th><th>Via</th></tr></thead>
+          <thead><tr><th>Date</th><th>Particulars</th><th>Type</th><th>No.</th><th className="num">Amount ₹</th><th>Via</th><th><span className="sr-only">Actions</span></th></tr></thead>
           <tbody ref={tbody}>
             {rows?.map((r, i) => (
               <tr key={r.id} className={`${i === sel ? 'sel' : ''} ${r.reversedBy || r.reversesVoucherId ? 'struck' : ''}`}
@@ -91,10 +95,17 @@ export function Daybook({ params }: { params?: { from?: string; to?: string; typ
                 <td>{r.typeName}</td><td>{r.voucherNo}</td>
                 <td className="num">{inr(r.totalMinor)}</td>
                 <td><span className={`src src-${r.source.toLowerCase()}`}>{r.source.toLowerCase()}</span></td>
+                {/* Reversed pairs are already cancelled; everything else can be edited or deleted from here. */}
+                <td className="row-actions" onClick={(e) => e.stopPropagation()}>
+                  {!r.reversedBy && !r.reversesVoucherId && <>
+                    <button className="ghost small" onClick={() => void editEntry(app, r.id)} aria-label={`Edit ${r.typeName} ${r.voucherNo}`}>Edit</button>
+                    <button className="ghost small danger" onClick={() => void deleteEntry(app, { id: r.id, voucherNo: r.voucherNo, typeName: r.typeName })} aria-label={`Delete ${r.typeName} ${r.voucherNo}`}>Delete</button>
+                  </>}
+                </td>
               </tr>
             ))}
           </tbody>
-          <tfoot><tr><td colSpan={4}>Total (excluding reversed pairs)</td><td className="num">{inr(total)}</td><td></td></tr></tfoot>
+          <tfoot><tr><td colSpan={4}>Total (excluding reversed pairs)</td><td className="num">{inr(total)}</td><td></td><td></td></tr></tfoot>
         </table>
       )}
       <p className="hint-bar"><Kbd>↑↓</Kbd> select · <Kbd>Enter</Kbd> open · <Kbd>F2</Kbd> period · <Kbd>Esc</Kbd> back</p>
