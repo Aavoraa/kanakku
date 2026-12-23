@@ -93,24 +93,27 @@ export async function ledgerStatement(db: Db, companyId: string, ledgerId: strin
   };
 }
 
-/** Open bills per party for receivables (debtors) or payables (creditors). */
+/**
+ * Open bills per party for receivables (debtors) or payables (creditors). A bill is (party, ref, bill date): the same
+ * ref in two years is two bills, each aged from its own date (bill_lines in migration 011).
+ */
 export async function ageing(db: Db, companyId: string, side: 'receivable' | 'payable', asOf: string) {
   const groupCode = side === 'receivable' ? 'SUNDRY_DEBTORS' : 'SUNDRY_CREDITORS';
   const sign = side === 'receivable' ? 1n : -1n;
   const bills = await many<{ ledger_id: string; party: string; counterparty_id: string | null; bill_ref: string; bill_date: string; due_date: string | null; open_minor: bigint }>(db,
     `WITH grp AS (SELECT path FROM ledger_groups WHERE company_id = $1 AND system_code = $3)
      SELECT ba.ledger_id, l.name AS party, l.counterparty_id, ba.bill_ref,
-            MIN(ba.bill_date)::text AS bill_date,
+            COALESCE(ba.bill_key, MIN(ba.bill_date))::text AS bill_date,
             (MIN(COALESCE(ba.due_date, ba.bill_date)) FILTER (WHERE ba.alloc_type = 'NEW_REF'))::text AS due_date,
             SUM(ba.amount_minor)::bigint AS open_minor
-       FROM bill_allocations ba
+       FROM bill_lines ba
        JOIN ledger_entries e ON e.id = ba.ledger_entry_id
        JOIN ledgers l ON l.id = ba.ledger_id
        JOIN ledger_groups g ON g.id = l.group_id
       WHERE ba.company_id = $1 AND e.voucher_date <= $2 AND g.path <@ (SELECT path FROM grp)
-      GROUP BY ba.ledger_id, l.name, l.counterparty_id, ba.bill_ref
+      GROUP BY ba.ledger_id, l.name, l.counterparty_id, ba.bill_ref, ba.bill_key
      HAVING SUM(ba.amount_minor) <> 0
-      ORDER BY l.name, MIN(ba.bill_date)`, [companyId, asOf, groupCode]);
+      ORDER BY l.name, COALESCE(ba.bill_key, MIN(ba.bill_date)), ba.bill_ref`, [companyId, asOf, groupCode]);
 
   type Buckets = { notDue: bigint; d1_30: bigint; d31_60: bigint; d61_90: bigint; d90plus: bigint; unadjusted: bigint; total: bigint };
   const parties = new Map<string, { ledgerId: string; counterpartyId: string | null; party: string; buckets: Buckets; bills: unknown[] }>();
@@ -154,12 +157,18 @@ export async function partyOutstanding(db: Db, companyId: string, counterpartyId
   };
 }
 
-/** Open bill references for one party ledger (for Agst Ref pickers). */
+/**
+ * Open bills of one party ledger (for Agst Ref pickers), oldest first. Bills sharing a ref are listed apart, each with
+ * its bill date; the picker sends that date back (EntryLine.billDate) to say which one a line settles.
+ */
 export async function openBills(db: Db, companyId: string, ledgerId: string) {
   return many(db,
-    `SELECT bill_ref AS "billRef", MIN(bill_date)::text AS "billDate", SUM(amount_minor)::bigint AS "openMinor"
-       FROM bill_allocations WHERE company_id = $1 AND ledger_id = $2 AND alloc_type IN ('NEW_REF','AGST_REF')
-      GROUP BY bill_ref HAVING SUM(amount_minor) <> 0 ORDER BY MIN(bill_date)`, [companyId, ledgerId]);
+    `SELECT bill_ref AS "billRef", COALESCE(bill_key, MIN(bill_date))::text AS "billDate",
+            (MIN(COALESCE(due_date, bill_date)) FILTER (WHERE alloc_type = 'NEW_REF'))::text AS "dueDate",
+            SUM(amount_minor)::bigint AS "openMinor"
+       FROM bill_lines WHERE company_id = $1 AND ledger_id = $2 AND alloc_type IN ('NEW_REF','AGST_REF')
+      GROUP BY bill_ref, bill_key HAVING SUM(amount_minor) <> 0
+      ORDER BY COALESCE(bill_key, MIN(bill_date)), bill_ref`, [companyId, ledgerId]);
 }
 
 export const yesterday = (iso: string) => addDays(iso, -1);

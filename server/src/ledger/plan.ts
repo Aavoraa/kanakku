@@ -18,6 +18,9 @@ export interface PlanEntry {
   bill?: { ref: string; type: AllocType; billDate: string; dueDate: string | null };
 }
 
+/** Tax-line component of a sale or purchase line carrying no GST: nil-rated, exempt or zero-rated (rate 0, tax 0). */
+export const UNTAXED = 'NONE';
+
 export interface PlanTaxLine {
   itemLineNo: number;
   hsnSac: string | null;
@@ -190,6 +193,14 @@ async function tradingPlan(
     if (ledger.taxComponent) throw fail('BAD_ITEM_LEDGER', `Line ${lineNo}: ${ledger.name} is a tax ledger`);
     const cost = gst.taxableFor(lineNo) + (ineligibleTaxByLine.get(lineNo) ?? 0n);
     entries.push({ ledgerId, amountMinor: goodsSign * cost });
+    // A line without GST (nil-rated, exempt, zero-rated) leaves no tax part; its value is still recorded for the returns.
+    if (lines[idx].ratePpm === 0) {
+      taxLines.push({
+        itemLineNo: lineNo, hsnSac: item.hsnSac ?? null, component: UNTAXED, ratePpm: 0,
+        taxableMinor: sign * gst.taxableFor(lineNo), taxMinor: 0n, ledgerId,
+        direction: sales ? 'OUTPUT' : 'INPUT', reverseCharge: rcm, itcEligible: sales || item.itcEligible,
+      });
+    }
 
     if (stockItem) {
       if (!item.qty || new Decimal(item.qty).lte(0)) throw fail('QTY_REQUIRED', `Line ${lineNo}: quantity is required for ${stockItem.name}`);
@@ -221,9 +232,7 @@ async function tradingPlan(
     if (sign === 1n) {
       settleEntry.bill = { ref: (!sales && input.partyRefNo) || VNO, type: 'NEW_REF', billDate, dueDate: due };
     } else {
-      settleEntry.bill = input.originalRef
-        ? { ref: input.originalRef, type: 'AGST_REF', billDate: input.date, dueDate: null }
-        : { ref: 'On Account', type: 'ON_ACCOUNT', billDate: input.date, dueDate: null };
+      settleEntry.bill = await againstRef(ctx, settle.id, input.originalRef, input.date);
     }
   }
   entries.unshift(settleEntry);   // party / cash / bank line first, Tally style
@@ -310,16 +319,14 @@ async function manualTradingPlan(
     if (ledger.billWise && ledger.counterpartyId) {
       counterpartyId ??= ledger.counterpartyId;
       if (e.billRef || e.billType) {
-        entry.bill = await allocationFor(ctx, input, ledger, e.billRef ?? null, e.billType ?? null);
+        entry.bill = await allocationFor(ctx, input, ledger, e.billRef ?? null, e.billType ?? null, e.billDate ?? null);
       } else if (sign === 1n) {
         const party = await ctx.party(ledger.counterpartyId);
         const billDate = (!sales && input.partyRefDate) || input.date;
         const due = input.dueDate ?? (party?.credit_days ? addDays(billDate, party.credit_days) : null);
         entry.bill = { ref: (!sales && input.partyRefNo) || VNO, type: 'NEW_REF', billDate, dueDate: due };
       } else {
-        entry.bill = input.originalRef
-          ? { ref: input.originalRef, type: 'AGST_REF', billDate: input.date, dueDate: null }
-          : { ref: 'On Account', type: 'ON_ACCOUNT', billDate: input.date, dueDate: null };
+        entry.bill = await againstRef(ctx, ledger.id, input.originalRef, input.date);
       }
     }
     entries.push(entry);
@@ -333,6 +340,23 @@ async function manualTradingPlan(
     warnings.push({ code: 'NO_ORIGINAL_INVOICE', message: 'GST requires a note to reference the original invoice.' });
   }
   assertBalanced(entries);
+
+  // No GST ledger line: the whole invoice is nil-rated, exempt or zero-rated. Its value (the sales or purchase side:
+  // every line but the party, cash/bank and round-off) is recorded as an untaxed line, as item mode does per line.
+  // An invoice mixing taxed and untaxed goods cannot be split from Dr/Cr lines; item mode records both parts.
+  if (taxLines.length === 0) {
+    const roundOff = ctx.systemLedger('ROUND_OFF').id;
+    const goods = entries.filter((e) => !ctx.ledger(e.ledgerId).counterpartyId && !ctx.isCashBank(e.ledgerId) && e.ledgerId !== roundOff);
+    const expected = (sales ? -1n : 1n) * sign;
+    const value = goods.reduce((s, e) => s + e.amountMinor, 0n) * expected;
+    const main = [...goods].sort((a, b) => (abs(b.amountMinor) > abs(a.amountMinor) ? 1 : -1))[0];
+    if (value > 0n && main) {
+      taxLines.push({
+        itemLineNo: entries.indexOf(main) + 1, hsnSac: null, component: UNTAXED, ratePpm: 0,
+        taxableMinor: value * sign, taxMinor: 0n, ledgerId: main.ledgerId, direction, reverseCharge: false, itcEligible: true,
+      });
+    }
+  }
 
   const party = counterpartyId ? await ctx.party(counterpartyId) : null;
   const components = new Set(taxLines.map((t) => t.component));
@@ -366,7 +390,7 @@ async function accountingPlan(ctx: LedgerContext, input: VoucherInput): Promise<
     const signed = e.side === 'DR' ? amount : -amount;
     const entry: PlanEntry = { ledgerId: ledger.id, amountMinor: signed };
     if (ledger.billWise && ledger.counterpartyId) {
-      entry.bill = await allocationFor(ctx, input, ledger, e.billRef ?? null, e.billType ?? null);
+      entry.bill = await allocationFor(ctx, input, ledger, e.billRef ?? null, e.billType ?? null, e.billDate ?? null);
     }
     entries.push(entry);
   }
@@ -402,17 +426,49 @@ async function accountingPlan(ctx: LedgerContext, input: VoucherInput): Promise<
 
 async function allocationFor(
   ctx: LedgerContext, input: VoucherInput, ledger: LedgerInfo, billRef: string | null, billType: AllocType | null,
+  billDate: string | null = null,
 ): Promise<NonNullable<PlanEntry['bill']>> {
   if (input.voucherType === 'OPENING') {
     return { ref: billRef ?? 'Opening', type: 'NEW_REF', billDate: input.date, dueDate: null };
   }
   if (!billRef) return { ref: 'On Account', type: 'ON_ACCOUNT', billDate: input.date, dueDate: null };
-  const existing = await maybeOne<{ bill_date: string }>(ctx.db,
-    `SELECT bill_date::text FROM bill_allocations
-      WHERE company_id = $1 AND ledger_id = $2 AND bill_ref = $3 AND alloc_type = 'NEW_REF' LIMIT 1`,
-    [ctx.company.id, ledger.id, billRef]);
-  const type = billType ?? (existing ? 'AGST_REF' : 'NEW_REF');
-  return { ref: billRef, type, billDate: existing?.bill_date ?? input.date, dueDate: null };
+  // A new bill or an advance starts a bill of its own, dated with this voucher, even if an older bill shares the ref.
+  if (billType === 'NEW_REF' || billType === 'ADVANCE' || billType === 'ON_ACCOUNT') {
+    return { ref: billRef, type: billType, billDate: input.date, dueDate: null };
+  }
+  const target = await billToSettle(ctx, ledger.id, billRef, billDate, input.date);
+  if (target) return { ref: billRef, type: 'AGST_REF', billDate: target, dueDate: null };
+  return { ref: billRef, type: billType ?? 'NEW_REF', billDate: input.date, dueDate: null };
+}
+
+/** An Agst Ref allocation against `ref` (a note against the original invoice), or On Account when there is none. */
+async function againstRef(ctx: LedgerContext, ledgerId: string, ref: string | null | undefined, date: string): Promise<NonNullable<PlanEntry['bill']>> {
+  if (!ref) return { ref: 'On Account', type: 'ON_ACCOUNT', billDate: date, dueDate: null };
+  return { ref, type: 'AGST_REF', billDate: (await billToSettle(ctx, ledgerId, ref, null, date)) ?? date, dueDate: null };
+}
+
+/**
+ * The bill (by its date) that an Agst Ref to `ref` settles. A party can have several bills with one ref (a supplier's
+ * "101" each financial year, or our own plain-numbered invoices from before financial-year numbering), so a bill is
+ * (ledger, ref, bill date). `chosen` (the bill date picked on the voucher screen) wins; otherwise the oldest bill still
+ * open; when all are settled, the latest one dated on or before the voucher. Null when the party has no such bill.
+ */
+export async function billToSettle(ctx: LedgerContext, ledgerId: string, ref: string, chosen: string | null, voucherDate: string): Promise<string | null> {
+  const bills = await many<{ bill_key: string; open_minor: bigint }>(ctx.db,
+    `SELECT bill_key::text, SUM(amount_minor)::bigint AS open_minor FROM bill_lines
+      WHERE company_id = $1 AND ledger_id = $2 AND bill_ref = $3 AND bill_key IS NOT NULL
+      GROUP BY bill_key ORDER BY bill_key`, [ctx.company.id, ledgerId, ref]);
+  if (!bills.length) {
+    if (chosen) throw fail('UNKNOWN_BILL', `There is no bill ${ref} dated ${chosen} for this party`);
+    return null;
+  }
+  if (chosen) {
+    if (!bills.some((b) => b.bill_key === chosen)) throw fail('UNKNOWN_BILL', `There is no bill ${ref} dated ${chosen} for this party`);
+    return chosen;
+  }
+  const open = bills.find((b) => b.open_minor !== 0n);
+  if (open) return open.bill_key;
+  return [...bills].reverse().find((b) => b.bill_key <= voucherDate)?.bill_key ?? bills[bills.length - 1].bill_key;
 }
 
 /** Lines on the same ledger without bill references are combined. */
@@ -439,4 +495,5 @@ export function assertBalanced(entries: PlanEntry[]) {
   if (entries.length < 2) throw new AppError('UNBALANCED', 422, 'A voucher needs at least two non-zero lines');
 }
 
+const abs = (n: bigint) => (n < 0n ? -n : n);
 const sumDebits = (entries: PlanEntry[]) => entries.reduce((s, e) => (e.amountMinor > 0n ? s + e.amountMinor : s), 0n);

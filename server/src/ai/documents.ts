@@ -270,8 +270,8 @@ async function aiClassifyLeftovers(db: Database, ctx: LedgerContext, bankLedgerI
     [ctx.company.id, bankLedgerId]);
   const bills = await many<{ ledger_id: string; refs: string; ref_list: string[] }>(db,
     `SELECT ledger_id, string_agg(bill_ref || '=' || abs(s)::numeric / 100, ', ') AS refs, array_agg(bill_ref) AS ref_list FROM (
-       SELECT ledger_id, bill_ref, SUM(amount_minor) AS s FROM bill_allocations WHERE company_id = $1 AND alloc_type IN ('NEW_REF','AGST_REF')
-       GROUP BY ledger_id, bill_ref HAVING SUM(amount_minor) <> 0) b GROUP BY ledger_id`, [ctx.company.id]);
+       SELECT ledger_id, bill_ref, SUM(amount_minor) AS s FROM bill_lines WHERE company_id = $1 AND alloc_type IN ('NEW_REF','AGST_REF')
+       GROUP BY ledger_id, bill_ref, bill_key HAVING SUM(amount_minor) <> 0) b GROUP BY ledger_id`, [ctx.company.id]);
   const billsBy = new Map(bills.map((b) => [b.ledger_id, b.refs]));
   // The model may only settle a bill that is actually open on that ledger (exact match, not a substring).
   const openRefs = new Map(bills.map((b) => [b.ledger_id, new Set(b.ref_list)]));

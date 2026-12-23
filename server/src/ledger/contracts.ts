@@ -35,6 +35,8 @@ export const EntryLine = z.object({
   amount: Dec,
   billRef: z.string().max(40).nullish(),
   billType: z.enum(['NEW_REF', 'AGST_REF', 'ADVANCE', 'ON_ACCOUNT']).nullish(),
+  /** Which of several open bills with the same ref an Agst Ref settles (its bill date); left out, the oldest open one. */
+  billDate: IsoDate.nullish(),
 });
 export type EntryLine = z.infer<typeof EntryLine>;
 
